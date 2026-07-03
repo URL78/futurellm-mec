@@ -50,7 +50,19 @@ Evaluated on Alibaba 2021 microservice traces, bursty arrivals, 4 edge servers. 
 
 **Honest read:** with *no training*, the zero-shot LLM already **matches** a strong hand-tuned heuristic — clearly better on reward and latency, roughly tied on deadline misses. This is the **"before"** baseline; reinforcement fine-tuning (Phase 5) is expected to push the miss rate clearly below Greedy.
 
-**Innovation-2 finding (LLM latency):** every LLM call (~550 ms mean) exceeds the ~37 ms task deadline — **100 % of calls violate the deadline**. An LLM cannot be used online per-task, which is precisely why the hybrid fallback exists.
+![Deadline miss rate by agent](experiments/results/figures/miss_rate.png)
+
+![Task latency and mean reward by agent](experiments/results/figures/latency_reward.png)
+
+**Innovation-2 finding (LLM latency):** every LLM call (~486 ms mean) exceeds the ~37 ms task deadline — **100 % of calls violate the deadline**. An LLM cannot be used online per-task, which is precisely why the hybrid fallback exists.
+
+![LLM inference latency vs task deadline](experiments/results/figures/llm_latency_hist.png)
+
+The decoder handles the LLM's non-deterministic output robustly — most responses parse as clean JSON, the rest via regex, with zero unrecoverable failures:
+
+![How LLM outputs were decoded](experiments/results/figures/decode_methods.png)
+
+> Figures are regenerated with `python experiments/plot_results.py`.
 
 ---
 
