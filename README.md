@@ -68,7 +68,7 @@ flowchart LR
     end
 
     subgraph AGENT["Agent (pluggable)"]
-        A{decide(state)}
+        A["decide(state)"]
     end
 
     SIM -- "state: numeric + text" --> AGENT
