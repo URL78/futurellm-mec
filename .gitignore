@@ -1,0 +1,30 @@
+# ── Secrets ──────────────────────────────────────────────
+.env
+*.key
+
+# ── Python ───────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
+
+# ── Large dataset (18 GB) — NOT versioned ────────────────
+# Regenerate with the scripts under data/ (see README "Dataset").
+data/alibaba_v2021/raw/
+data/alibaba_v2021/data/
+data/alibaba_v2021/filtered/
+
+# ── Regenerable runtime artifacts ────────────────────────
+experiments/results/llm_cache.json
+
+# ── OS / editor cruft ────────────────────────────────────
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# ── Claude Code local settings ───────────────────────────
+.claude/

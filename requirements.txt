@@ -1,0 +1,15 @@
+# futurellm-mec — Python dependencies
+# Install into a virtual environment (see README "Setup").
+#
+# NOTE on torch: the pinned version below is the CPU build used in development.
+# If `pip install torch==2.12.1` pulls a CUDA build you don't want, install the
+# CPU wheel explicitly first:
+#     pip install torch==2.12.1 --index-url https://download.pytorch.org/whl/cpu
+
+numpy==2.4.4
+torch==2.12.1
+groq==0.37.1
+python-dotenv==1.2.1
+
+# Plotting (used for results figures / Phase 6 analysis)
+matplotlib==3.9.2
