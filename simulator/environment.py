@@ -118,6 +118,16 @@ class MECEnvironment:
         self._episode_rewards: List[float] = []
         self._rng = random.Random(seed)
 
+    def set_task_schedule(self, replay):
+        self.task_generator = replay
+        self.device.task_generator = replay
+        self._trace_end_ms = replay.schedule.end_ms
+
+    def _episode_done(self) -> bool:
+        trace_end = getattr(self, "_trace_end_ms", None)
+        return (self._step_count >= self.episode_length or
+                (trace_end is not None and self.device.current_time_ms >= trace_end))
+
     # ──────────────────────────────────────────────────────────────
     # Gymnasium-style interface
     # ──────────────────────────────────────────────────────────────
@@ -163,11 +173,10 @@ class MECEnvironment:
             self.device.step(self.time_step_ms)
             self.channel.update()
             self._step_count += 1
-            if not self._pending_tasks:
-                self._pending_tasks = self.device.generate_tasks(self.time_step_ms)
+            self._pending_tasks.extend(self.device.generate_tasks(self.time_step_ms))
             if self._pending_tasks:
                 self._current_task = self._pending_tasks.pop(0)
-            done = self._step_count >= self.episode_length
+            done = self._episode_done()
             return self._build_state(), 0.0, done, {"step": self._step_count, "action": action, "note": "no_task"}
 
         task = self._current_task
@@ -223,16 +232,14 @@ class MECEnvironment:
         self._step_count += 1
 
         # ── 5. Get next task ──────────────────────────────────────
-        if not self._pending_tasks:
-            new_tasks = self.device.generate_tasks(self.time_step_ms)
-            self._pending_tasks.extend(new_tasks)
+        self._pending_tasks.extend(self.device.generate_tasks(self.time_step_ms))
 
         if self._pending_tasks:
             self._current_task = self._pending_tasks.pop(0)
         else:
             self._current_task = None  # rare: no new tasks this step
 
-        done = self._step_count >= self.episode_length
+        done = self._episode_done()
 
         info = {
             "step": self._step_count,

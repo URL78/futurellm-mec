@@ -39,15 +39,37 @@ from agents.round_robin_agent import RoundRobinAgent
 from evaluation.metrics import MetricsTracker, EpisodeResult
 
 # ── Config ────────────────────────────────────────────────────────
-DATA_DIR = r"E:\futurellm-mec\data\alibaba_v2021\filtered\msrtqps_filtered.csv"
+DATA_DIR = os.path.abspath(os.path.join(
+    os.path.dirname(__file__), "..", "data", "alibaba_v2021", "filtered",
+    "providerRPC_MCR_40_services_instance_preserving.csv",
+))
 NUM_EPISODES = 20       # increase to 100 for final results
 NUM_SERVERS  = 4
 EPISODE_LEN  = 200      # timesteps per episode
 SEED         = 42
+WORKLOAD_SEED = 4201
+TASK_ATTRIBUTE_SEED = 4202
+ARRIVAL_INTERPRETATION = "instance_independent"  # explicit assumption; not established by Alibaba docs
 USE_TRACE    = True     # set False to use synthetic TaskGenerator instead
 # ──────────────────────────────────────────────────────────────────
 
-def make_env(seed: int = SEED) -> MECEnvironment:
+def build_workload_schedule(seed: int = SEED):
+    if not USE_TRACE:
+        return None
+    player = TracePlayer(csv_path=DATA_DIR, interval_ms=10.0,
+                         workload_seed=WORKLOAD_SEED,
+                         simulation_seed=seed,
+                         interpretation_mode=ARRIVAL_INTERPRETATION,
+                         task_attribute_seed=TASK_ATTRIBUTE_SEED).load(verbose=False)
+    schedule = player.schedule
+    metadata_path = os.path.join(os.path.dirname(__file__), "results", "workload_metadata.json")
+    os.makedirs(os.path.dirname(metadata_path), exist_ok=True)
+    with open(metadata_path, "w", encoding="utf-8") as metadata_file:
+        metadata_file.write(schedule.metadata_json)
+    return schedule
+
+
+def make_env(seed: int = SEED, workload_schedule=None) -> MECEnvironment:
     env = MECEnvironment(
         num_servers=NUM_SERVERS,
         arrival_rate=8.0,
@@ -61,14 +83,11 @@ def make_env(seed: int = SEED) -> MECEnvironment:
         }
     )
     if USE_TRACE:
-        try:
-            player = TracePlayer(csv_path=DATA_DIR, max_files=1, seed=seed)
-            player.load(verbose=False)
-            env.task_generator = player
-            env.device.task_generator = player
-            print(f"  [TracePlayer] Alibaba trace loaded.")
-        except FileNotFoundError:
-            print(f"  [TracePlayer] Data not found — using synthetic TaskGenerator.")
+        if workload_schedule is None:
+            workload_schedule = build_workload_schedule(seed)
+        from simulator.trace_player import ScheduleReplay
+        env.set_task_schedule(ScheduleReplay(workload_schedule))
+        print("  [TracePlayer] providerRPC_MCR schedule loaded.")
     return env
 
 
@@ -125,7 +144,7 @@ def main():
     print("\nFUTURELLM-MEC — Baseline Evaluation")
     print("=" * 50)
 
-    env = make_env()
+    schedule = build_workload_schedule() if USE_TRACE else None
     print(f"Environment: {NUM_SERVERS} servers, {EPISODE_LEN} steps/episode\n")
 
     agents = [
@@ -137,6 +156,7 @@ def main():
     all_summaries = []
     for agent in agents:
         print(f"\nRunning {agent.name} for {NUM_EPISODES} episodes...")
+        env = make_env(workload_schedule=schedule)
         tracker = run_agent(agent, env, NUM_EPISODES)
         tracker.print_summary()
         all_summaries.append(tracker.summary())

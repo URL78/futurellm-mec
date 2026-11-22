@@ -33,6 +33,14 @@ class Task:
     assigned_time: float = 0.0   # when it was assigned to this server
     start_time: float = 0.0      # when processing actually started
     finish_time: float = 0.0     # when processing completed
+    # Optional trace provenance; these fields are labels, not agent features.
+    service_id: Optional[str] = None
+    instance_ids: tuple[str, ...] = ()
+    observation_timestamp_ms: Optional[int] = None
+    observed_metric: Optional[str] = None
+    arrival_rate_calls_per_second: Optional[float] = None
+    observed_mcr_calls_per_second: Optional[float] = None
+    source_observations: tuple[tuple[str, float], ...] = ()
 
 
 class EdgeServer:

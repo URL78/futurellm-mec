@@ -1,380 +1,365 @@
-"""
-simulator/trace_player.py
-==========================
-TracePlayer — replaces TaskGenerator's fake Poisson arrivals with
-real Alibaba v2021 microservice traffic patterns.
+"""Build deterministic synthetic MEC tasks from Alibaba MSRTQps observations.
 
-Accepts TWO input modes:
-  Mode A — filtered CSV (recommended, fast):
-      TracePlayer(csv_path=r"E:/futurellm-mec/data/alibaba_v2021/filtered/msrtqps_filtered.csv")
-
-  Mode B — raw CSV folder (slow, needs raw files):
-      TracePlayer(data_dir=r"E:/futurellm-mec/data/alibaba_v2021/data/MSRTQps")
-
-Column reference (from inspection of actual data):
-  timestamp  → ms from trace start (0 to 1,740,000 per file)
-  msname     → hashed microservice ID
-  metric     → HTTP_MCR, HTTP_RT, consumerRPC_MCR, consumerRPC_RT, etc.
-  value      → numeric measurement
-
-MCR metrics → task arrival rate (calls/sec)
-RT  metrics → task deadline/latency target (ms)
-
-Drop-in replacement for TaskGenerator:
-  Same API: generate_batch(current_time_ms, dt_ms) → List[Task]
+One sampled RPC arrival is represented as one synthetic MEC task. Task CPU demand,
+payload size, deadline, priority, and type come from simulator configuration; none
+of these attributes is observed in the Alibaba trace.
 """
 
 from __future__ import annotations
-import os
-import random
-import math
-import pandas as pd
+
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
 import numpy as np
-from typing import List, Optional
+import pandas as pd
+
 from simulator.edge_server import Task
+from simulator.task_generator import DEFAULT_TYPE_DIST, TASK_TYPES
 
-MCR_METRICS = {"HTTP_MCR", "consumerRPC_MCR", "providerRPC_MCR", "consumerMQ_MCR"}
-RT_METRICS  = {"HTTP_RT",  "consumerRPC_RT",  "providerRPC_RT",  "consumerMQ_RT"}
 
-NUM_SERVICES_TO_SAMPLE = 50
-BUCKET_MS = 60_000   # 1 minute buckets — smooths per-row noise
+METRIC = "providerRPC_MCR"
+BUCKET_MS = 60_000
+EXPECTED_COLUMNS = ["timestamp", "msname", "msinstanceid", "metric", "value"]
+INTERPRETATIONS = {
+    "instance_independent": (
+        "Assumes each instance row is a disjoint rate stream; cross-container "
+        "semantics are undocumented."
+    ),
+    "service_sum": (
+        "Sums observed instance values per service/timestamp; assumes disjoint "
+        "instance rates and may double-count if rows repeat a service-level rate."
+    ),
+    "service_mean": (
+        "Averages observed instance values per service/timestamp; represents a "
+        "mean of observed rows, not a documented service total."
+    ),
+}
+TASK_CONFIG = {
+    "source": "simulator.task_generator.TASK_TYPES and DEFAULT_TYPE_DIST",
+    "base_cpu_demand_billion_cycles": 0.5,
+    "cpu_jitter_uniform": [0.8, 1.2],
+    "task_type_probabilities": dict(DEFAULT_TYPE_DIST),
+    "task_types": TASK_TYPES,
+    "attributes_are_simulated_not_observed": [
+        "cpu_demand_cycles", "size_kb", "deadline_ms", "priority", "task_type"
+    ],
+}
+
+
+@dataclass(frozen=True, order=True)
+class TraceObservation:
+    timestamp_ms: int
+    service_id: str
+    instance_id: str
+    metric: str
+    value: float
+
+
+@dataclass(frozen=True)
+class ScheduledTask:
+    task_id: int
+    size_kb: float
+    cpu_demand_cycles: float
+    deadline_ms: float
+    task_type: str
+    priority: int
+    arrival_time: float
+    service_id: str
+    instance_ids: tuple[str, ...]
+    observation_timestamp_ms: int
+    arrival_rate_calls_per_second: float
+    observed_mcr_calls_per_second: Optional[float]
+    source_observations: tuple[tuple[str, float], ...]
+    metric: str = METRIC
+
+    def as_task(self) -> Task:
+        return Task(
+            task_id=self.task_id,
+            size_kb=self.size_kb,
+            cpu_demand_cycles=self.cpu_demand_cycles,
+            deadline_ms=self.deadline_ms,
+            task_type=self.task_type,
+            priority=self.priority,
+            arrival_time=self.arrival_time,
+            service_id=self.service_id,
+            instance_ids=self.instance_ids,
+            observation_timestamp_ms=self.observation_timestamp_ms,
+            observed_metric=self.metric,
+            arrival_rate_calls_per_second=self.arrival_rate_calls_per_second,
+            observed_mcr_calls_per_second=self.observed_mcr_calls_per_second,
+            source_observations=self.source_observations,
+        )
+
+
+@dataclass(frozen=True)
+class WorkloadSchedule:
+    events: tuple[ScheduledTask, ...]
+    observations: tuple[TraceObservation, ...]
+    start_ms: int
+    end_ms: int
+    interval_ms: float
+    metadata_json: str
+
+
+class ScheduleReplay:
+    """Independent cursor over a shared immutable schedule."""
+
+    def __init__(self, schedule: WorkloadSchedule):
+        self.schedule = schedule
+        self._index = 0
+
+    def reset(self):
+        self._index = 0
+
+    def generate_batch(self, current_time_ms: float, dt_ms: float) -> list[Task]:
+        end_ms = current_time_ms + dt_ms
+        if current_time_ms < self.schedule.start_ms or end_ms > self.schedule.end_ms + 1e-9:
+            raise ValueError(
+                f"Requested interval [{current_time_ms}, {end_ms}] exceeds trace "
+                f"[{self.schedule.start_ms}, {self.schedule.end_ms}]"
+            )
+        events = self.schedule.events
+        if self._index < len(events) and events[self._index].arrival_time < current_time_ms:
+            raise ValueError("Replay skipped scheduled arrivals before the requested interval")
+        batch = []
+        while self._index < len(events) and events[self._index].arrival_time < end_ms:
+            batch.append(events[self._index].as_task())
+            self._index += 1
+        return batch
 
 
 class TracePlayer:
-    """
-    Replays Alibaba v2021 MSRTQps trace as a task arrival stream.
-
-    Quickstart:
-        player = TracePlayer(csv_path=r"E:/futurellm-mec/data/alibaba_v2021/filtered/msrtqps_filtered.csv")
-        player.load()
-        tasks = player.generate_batch(current_time_ms=0.0, dt_ms=10.0)
-    """
+    """Validate instance-preserving observations and pre-generate synthetic tasks."""
 
     def __init__(
         self,
-        csv_path: Optional[str] = None,      # Mode A: pre-filtered CSV
-        data_dir: Optional[str] = None,      # Mode B: raw folder
-        num_services: int = NUM_SERVICES_TO_SAMPLE,
-        max_files: int = 3,                  # only used in Mode B
-        seed: int = 42,
-        fallback_arrival_rate: float = 5.0,
+        csv_path: str,
+        interval_ms: float = 10.0,
+        workload_seed: int = 42,
+        simulation_seed: int = 42,
+        arrival_model: str = "poisson",
+        interpretation_mode: str = "instance_independent",
+        task_attribute_seed: Optional[int] = None,
     ):
-        self.csv_path  = csv_path
-        self.data_dir  = data_dir
-        self.num_services = num_services
-        self.max_files = max_files
-        self.seed      = seed
-        self.fallback_arrival_rate = fallback_arrival_rate
-
-        if csv_path is None and data_dir is None:
-            raise ValueError("Provide either csv_path (filtered CSV) or data_dir (raw folder)")
-
-        self._rng     = random.Random(seed)
-        self._trace: Optional[pd.DataFrame] = None
-        self._services: List[str] = []
-        self._max_trace_ms: float = 0.0
-        self._task_counter: int   = 0
-        self._sim_time_ms: float  = 0.0
-
-    # ──────────────────────────────────────────────────────────────
-    # Loading
-    # ──────────────────────────────────────────────────────────────
+        if interval_ms <= 0:
+            raise ValueError("interval_ms must be positive")
+        if arrival_model != "poisson":
+            raise ValueError("Only the explicitly assumed Poisson arrival model is supported")
+        if interpretation_mode not in INTERPRETATIONS:
+            raise ValueError(
+                f"interpretation_mode must be one of {sorted(INTERPRETATIONS)}"
+            )
+        self.csv_path = Path(csv_path)
+        self.interval_ms = float(interval_ms)
+        self.workload_seed = int(workload_seed)
+        self.simulation_seed = int(simulation_seed)
+        self.arrival_model = arrival_model
+        self.interpretation_mode = interpretation_mode
+        self.task_attribute_seed = int(
+            task_attribute_seed if task_attribute_seed is not None else workload_seed + 1
+        )
+        self.observations: tuple[TraceObservation, ...] = ()
+        self.schedule: Optional[WorkloadSchedule] = None
 
     def load(self, verbose: bool = True) -> "TracePlayer":
-        """Load and preprocess trace. Call once before simulation."""
-        if self.csv_path is not None:
-            self._load_from_filtered_csv(verbose)
-        else:
-            self._load_from_raw_dir(verbose)
-        return self
-
-    def _load_from_filtered_csv(self, verbose: bool):
-        """
-        Mode A: load from pre-filtered CSV.
-        Fast (~2-5 seconds). This is the recommended path.
-        The filtered CSV already has columns: timestamp, msname, metric, value
-        """
-        if verbose:
-            print(f"TracePlayer: loading filtered CSV...")
-            print(f"  Path: {self.csv_path}")
-
-        if not os.path.exists(self.csv_path):
-            raise FileNotFoundError(f"Filtered CSV not found: {self.csv_path}")
-
+        if not self.csv_path.is_file():
+            raise FileNotFoundError(self.csv_path)
         raw = pd.read_csv(
             self.csv_path,
-            dtype={"timestamp": "int32", "value": "float32"},
+            dtype={"msname": "string", "msinstanceid": "string", "metric": "string"},
         )
+        if raw.columns.tolist() != EXPECTED_COLUMNS:
+            raise ValueError(f"Expected columns {EXPECTED_COLUMNS}, got {raw.columns.tolist()}")
+        provider = raw.loc[raw["metric"] == METRIC, EXPECTED_COLUMNS].copy()
+        if provider.empty:
+            raise ValueError(f"No {METRIC} observations in {self.csv_path.name}")
 
-        if verbose:
-            print(f"  Loaded {len(raw):,} rows")
-            print(f"  Columns: {raw.columns.tolist()}")
-            print(f"  Metrics: {raw['metric'].unique().tolist()}")
+        provider["timestamp"] = pd.to_numeric(provider["timestamp"], errors="raise")
+        timestamp_values = provider["timestamp"].to_numpy(dtype="float64")
+        if not np.isfinite(timestamp_values).all() or provider["timestamp"].isna().any() or (
+            provider["timestamp"] % 1 != 0
+        ).any():
+            raise ValueError("Selected timestamps must be finite integer milliseconds")
+        provider["timestamp"] = provider["timestamp"].astype("int64")
+        provider["value"] = pd.to_numeric(provider["value"], errors="raise").astype("float64")
+        if provider[["timestamp", "msname", "msinstanceid", "metric", "value"]].isna().any().any():
+            raise ValueError("Selected trace observations contain missing fields")
+        if (provider["msname"].str.strip() == "").any() or (
+            provider["msinstanceid"].str.strip() == ""
+        ).any():
+            raise ValueError("Selected service and instance IDs must be non-empty")
+        if not np.isfinite(provider["value"].to_numpy()).all() or (provider["value"] < 0).any():
+            raise ValueError("MCR observations must be finite and non-negative")
+        duplicate_key = ["timestamp", "msname", "msinstanceid", "metric"]
+        if provider.duplicated(duplicate_key).any():
+            raise ValueError("Duplicate service/instance/timestamp/metric observations found")
 
-        self._build_trace(raw, verbose)
-
-    def _load_from_raw_dir(self, verbose: bool):
-        """Mode B: load from raw MSRTQps CSV folder. Slower (~30-60s)."""
-        if verbose:
-            print(f"TracePlayer: loading from raw directory...")
-
-        all_files = sorted([
-            f for f in os.listdir(self.data_dir)
-            if f.startswith("MSRTQps_") and f.endswith(".csv")
-        ])
-        files_to_load = all_files[:self.max_files]
-
-        if not files_to_load:
-            raise FileNotFoundError(f"No MSRTQps_*.csv files in {self.data_dir}")
-
-        chunks = []
-        for fname in files_to_load:
-            fpath = os.path.join(self.data_dir, fname)
-            df = pd.read_csv(
-                fpath,
-                usecols=[1, 2, 4, 5],
-                names=["timestamp", "msname", "metric", "value"],
-                header=0,
-                dtype={"timestamp": "int32", "value": "float32"},
+        # Canonical ordering ensures CSV row order cannot change RNG consumption.
+        provider.sort_values(duplicate_key, kind="mergesort", inplace=True)
+        observations = tuple(
+            TraceObservation(
+                timestamp_ms=int(row.timestamp),
+                service_id=str(row.msname),
+                instance_id=str(row.msinstanceid),
+                metric=str(row.metric),
+                value=float(row.value),
             )
-            df = df[df["metric"].isin(MCR_METRICS | RT_METRICS)]
-            chunks.append(df)
-            if verbose:
-                print(f"  Loaded {fname}: {len(df):,} rows")
-
-        raw = pd.concat(chunks, ignore_index=True)
-        self._build_trace(raw, verbose)
-
-    def _build_trace(self, raw: pd.DataFrame, verbose: bool):
-        """
-        Shared preprocessing for both modes.
-
-        What this does and why:
-          1. Select 50 services with BOTH MCR and RT data
-             (need both to know arrival rate AND deadline for each task)
-          2. Bucket timestamps into 1-minute windows
-             (smooths out per-second noise, gives stable arrival rates)
-          3. Merge MCR and RT into one row per (bucket, service)
-             (easier to look up at simulation time)
-          4. Normalise MCR to 0.1-20 tasks/sec
-             (Alibaba values are relative; we map to realistic MEC rates)
-          5. Normalise RT to 20-300ms deadlines
-             (same reason — map to realistic MEC latency targets)
-        """
-        # Step 1: select services with complete data
-        has_mcr = set(raw[raw["metric"].isin(MCR_METRICS)]["msname"].unique())
-        has_rt  = set(raw[raw["metric"].isin(RT_METRICS)]["msname"].unique())
-        complete = list(has_mcr & has_rt)
-
-        if verbose:
-            print(f"  Services with complete MCR+RT data: {len(complete)}")
-
-        if len(complete) < self.num_services:
-            self._services = complete
-        else:
-            self._rng.shuffle(complete)
-            self._services = complete[:self.num_services]
-
-        raw = raw[raw["msname"].isin(self._services)].copy()
-
-        # Step 2: bucket timestamps
-        raw["bucket_ms"] = (raw["timestamp"] // BUCKET_MS) * BUCKET_MS
-
-        # Step 3: separate and merge MCR + RT
-        mcr_df = (
-            raw[raw["metric"].isin(MCR_METRICS)]
-            .groupby(["bucket_ms", "msname"])["value"]
-            .mean().reset_index().rename(columns={"value": "mcr"})
+            for row in provider.itertuples(index=False)
         )
-        rt_df = (
-            raw[raw["metric"].isin(RT_METRICS)]
-            .groupby(["bucket_ms", "msname"])["value"]
-            .mean().reset_index().rename(columns={"value": "rt"})
-        )
-
-        self._trace = pd.merge(mcr_df, rt_df, on=["bucket_ms", "msname"], how="inner")
-
-        # Steps 4 & 5: normalise to realistic MEC ranges
-        #
-        # WHY: Alibaba MCR values are raw calls/sec (e.g. 17.7, 200, 0.3)
-        # not normalised 0-1. We use min-max scaling to map the full
-        # observed range to [0.1, 1.5] tasks/sec per service.
-        # 50 services x max 1.5 tasks/sec = 75 tasks/sec peak
-        # 4 servers x ~10 tasks/sec capacity = 40 tasks/sec steady
-        # This creates realistic load: manageable normally, hard during bursts.
-        #
-        # Similarly RT values are raw ms — map to [30, 200] ms deadlines.
-
-        mcr_min = self._trace["mcr"].quantile(0.05)   # ignore outliers
-        mcr_max = self._trace["mcr"].quantile(0.95)
-        if mcr_max > mcr_min:
-            self._trace["mcr"] = (
-                (self._trace["mcr"].clip(mcr_min, mcr_max) - mcr_min)
-                / (mcr_max - mcr_min)
-            ) * 1.4 + 0.1   # map to 0.1–1.5 tasks/sec per service
-
-        rt_min = self._trace["rt"].quantile(0.05)
-        rt_max = self._trace["rt"].quantile(0.95)
-        if rt_max > rt_min:
-            self._trace["rt"] = (
-                (self._trace["rt"].clip(rt_min, rt_max) - rt_min)
-                / (rt_max - rt_min)
-            ) * 170.0 + 30.0  # map to 30–200 ms deadlines
-
-        self._max_trace_ms = float(self._trace["bucket_ms"].max())
-
-        if verbose:
-            print(f"  Selected {len(self._services)} services")
-            print(f"  Trace buckets: {len(self._trace):,} (bucket, service) pairs")
-            print(f"  Time range: 0 to {self._max_trace_ms/1000:.0f}s")
-            print(f"  MCR range: {self._trace['mcr'].min():.2f} - {self._trace['mcr'].max():.2f} tasks/sec")
-            print(f"  RT range:  {self._trace['rt'].min():.1f} - {self._trace['rt'].max():.1f} ms")
-            print("TracePlayer ready.")
-
-    # ──────────────────────────────────────────────────────────────
-    # Runtime API — same interface as TaskGenerator
-    # ──────────────────────────────────────────────────────────────
-
-    def generate_batch(self, current_time_ms: float, dt_ms: float) -> List[Task]:
-        """
-        Generate tasks arriving in [current_time_ms, current_time_ms + dt_ms].
-        Drop-in replacement for TaskGenerator.generate_batch().
-
-        What happens:
-          1. Map simulation time to trace time (loops when trace ends)
-          2. Look up the 1-minute bucket for this moment
-          3. For each active service, sample number of arrivals from Poisson
-          4. Build Task objects with deadline from real RT data
-        """
-        self._sim_time_ms = current_time_ms
-
-        # Loop trace when simulation runs longer than trace duration
-        trace_time_ms = current_time_ms % (self._max_trace_ms + BUCKET_MS)
-        bucket = int(trace_time_ms // BUCKET_MS) * BUCKET_MS
-
-        bucket_data = self._trace[self._trace["bucket_ms"] == bucket]
-
-        if bucket_data.empty:
-            return self._fallback_batch(current_time_ms, dt_ms)
-
-        tasks = []
-        for _, row in bucket_data.iterrows():
-            expected = row["mcr"] * dt_ms / 1000.0
-            n = self._poisson_sample(expected)
-            for _ in range(n):
-                arrival = current_time_ms + self._rng.uniform(0, dt_ms)
-                tasks.append(self._make_task(
-                    arrival_time_ms=arrival,
-                    deadline_ms=float(row["rt"]),
-                    service_name=str(row["msname"]),
-                ))
-
-        return sorted(tasks, key=lambda t: t.arrival_time)
-
-    def reset(self):
-        """Reset simulation clock — call at episode start."""
-        self._sim_time_ms  = 0.0
-        self._task_counter = 0
-
-    # ──────────────────────────────────────────────────────────────
-    # Task construction
-    # ──────────────────────────────────────────────────────────────
-
-    def _make_task(self, arrival_time_ms: float, deadline_ms: float,
-                   service_name: str) -> Task:
-        self._task_counter += 1
-
-        # CPU demand derived from deadline:
-        # tight deadline (20ms) → light task (0.2B cycles)
-        # loose deadline (300ms) → heavy task (2.0B cycles)
-        cpu_demand = 0.2 + (deadline_ms - 20.0) / 280.0 * 1.8
-        cpu_demand *= self._rng.uniform(0.8, 1.2)
-
-        size_kb = max(50.0, 100.0 + cpu_demand * 400.0 + self._rng.gauss(0, 50))
-
-        # Task type from deadline urgency
-        if deadline_ms < 50:
-            task_type, priority = "safety_critical", 5
-        elif deadline_ms < 100:
-            task_type, priority = "ar_rendering", 3
-        elif deadline_ms < 180:
-            task_type, priority = "video_processing", 2
-        else:
-            task_type, priority = "background_sync", 1
-
-        return Task(
-            task_id=self._task_counter,
-            size_kb=round(size_kb, 2),
-            cpu_demand_cycles=round(cpu_demand, 4),
-            deadline_ms=round(deadline_ms, 2),
-            task_type=task_type,
-            priority=priority,
-            arrival_time=round(arrival_time_ms, 2),
-        )
-
-    def _fallback_batch(self, current_time_ms: float, dt_ms: float) -> List[Task]:
-        """Synthetic fallback when trace has no data for this bucket."""
-        n = self._poisson_sample(self.fallback_arrival_rate * dt_ms / 1000.0)
-        tasks = []
-        for _ in range(n):
-            arrival = current_time_ms + self._rng.uniform(0, dt_ms)
-            tasks.append(self._make_task(
-                arrival_time_ms=arrival,
-                deadline_ms=self._rng.uniform(50, 200),
-                service_name="fallback",
-            ))
-        return sorted(tasks, key=lambda t: t.arrival_time)
-
-    def _poisson_sample(self, lam: float) -> int:
-        if lam <= 0:
-            return 0
-        if lam > 20:
-            return max(0, round(self._rng.gauss(lam, math.sqrt(lam))))
-        L = math.exp(-lam)
-        k, p = 0, 1.0
-        while p > L:
-            k += 1
-            p *= self._rng.random()
-        return k - 1
-
-    # ──────────────────────────────────────────────────────────────
-    # Stats (for your report)
-    # ──────────────────────────────────────────────────────────────
-
-    def get_burst_stats(self) -> dict:
-        """
-        Burstiness index = std/mean of arrival rate across time buckets.
-        A Poisson process has burstiness ~ 0. Real traffic is >> 0.
-        Use this number in your report to justify using real trace data.
-        """
-        if self._trace is None:
-            return {}
-        per_bucket = self._trace.groupby("bucket_ms")["mcr"].sum()
-        return {
-            "mean_arrival_rate":  float(per_bucket.mean()),
-            "std_arrival_rate":   float(per_bucket.std()),
-            "burstiness_index":   float(per_bucket.std() / per_bucket.mean()),
-            "peak_arrival_rate":  float(per_bucket.max()),
-            "min_arrival_rate":   float(per_bucket.min()),
-            "num_time_buckets":   len(per_bucket),
+        timestamps = sorted({item.timestamp_ms for item in observations})
+        gaps = [(left, right) for left, right in zip(timestamps, timestamps[1:])
+                if right - left != BUCKET_MS]
+        if gaps:
+            raise ValueError(f"Missing or irregular global trace buckets: {gaps[:10]}")
+        expected_timestamps = set(timestamps)
+        by_service: dict[str, set[int]] = {}
+        for item in observations:
+            by_service.setdefault(item.service_id, set()).add(item.timestamp_ms)
+        incomplete = {
+            service: sorted(expected_timestamps - service_times)
+            for service, service_times in by_service.items()
+            if service_times != expected_timestamps
         }
+        if incomplete:
+            raise ValueError(
+                "Missing service/timestamp observations; values are not treated as zero: "
+                f"{list(incomplete.items())[:5]}"
+            )
 
-    def summary(self) -> str:
-        s = self.get_burst_stats()
-        return (
-            f"TracePlayer Summary\n"
-            f"  Services sampled:    {len(self._services)}\n"
-            f"  Trace duration:      {self._max_trace_ms/1000:.0f}s\n"
-            f"  Mean arrival rate:   {s.get('mean_arrival_rate',0):.2f} tasks/sec\n"
-            f"  Burstiness index:    {s.get('burstiness_index',0):.3f}  "
-            f"(0=Poisson, >1=very bursty)\n"
-            f"  Peak arrival rate:   {s.get('peak_arrival_rate',0):.2f} tasks/sec\n"
-            f"  Tasks generated:     {self._task_counter}"
+        self.observations = observations
+        self.schedule = self._generate_schedule(observations, timestamps)
+        if verbose:
+            print(f"TracePlayer: {len(observations):,} {METRIC} observations, "
+                  f"{len(self.schedule.events):,} simulated tasks "
+                  f"({self.interpretation_mode})")
+        return self
+
+    def replay(self) -> ScheduleReplay:
+        if self.schedule is None:
+            raise RuntimeError("Call load() before replay()")
+        return ScheduleReplay(self.schedule)
+
+    def _rate_streams(self, observations):
+        """Return sorted rates while retaining their source instance observations."""
+        grouped: dict[tuple[int, str], list[TraceObservation]] = {}
+        for observation in observations:
+            grouped.setdefault((observation.timestamp_ms, observation.service_id), []).append(observation)
+        streams = []
+        for (timestamp, service), rows in sorted(grouped.items()):
+            rows.sort(key=lambda row: row.instance_id)
+            if self.interpretation_mode == "instance_independent":
+                for row in rows:
+                    streams.append((timestamp, service, (row.instance_id,), row.value,
+                                    ((row.instance_id, row.value),)))
+            else:
+                values = [row.value for row in rows]
+                rate = sum(values) if self.interpretation_mode == "service_sum" else sum(values) / len(values)
+                streams.append((timestamp, service, tuple(row.instance_id for row in rows), rate,
+                                tuple((row.instance_id, row.value) for row in rows)))
+        return streams
+
+    def _generate_schedule(self, observations, timestamps) -> WorkloadSchedule:
+        source_start_ms = int(timestamps[0])
+        start_ms = 0
+        end_ms = int(timestamps[-1] - source_start_ms + BUCKET_MS)
+        rates_by_timestamp: dict[int, list[tuple]] = {}
+        for stream in self._rate_streams(observations):
+            rates_by_timestamp.setdefault(stream[0], []).append(stream)
+        for rows in rates_by_timestamp.values():
+            rows.sort(key=lambda row: (row[1], row[2]))
+
+        arrival_rng = np.random.default_rng(self.workload_seed)
+        attribute_rng = np.random.default_rng(self.task_attribute_seed)
+        task_types = list(DEFAULT_TYPE_DIST)
+        type_weights = [DEFAULT_TYPE_DIST[name] for name in task_types]
+        events = []
+        task_id = 0
+        for source_timestamp in timestamps:
+            rows = rates_by_timestamp.get(int(source_timestamp))
+            if not rows:
+                raise ValueError(f"Missing providerRPC_MCR bucket at {source_timestamp} ms")
+            bucket_start_ms = int(source_timestamp) - source_start_ms
+            for _, service_id, instance_ids, observed_rate, source_observations in rows:
+                expected = self.expected_arrivals(observed_rate, BUCKET_MS)
+                count = int(arrival_rng.poisson(expected))
+                for _ in range(count):
+                    arrival_time = bucket_start_ms + arrival_rng.uniform(0.0, BUCKET_MS)
+                    task_type = str(attribute_rng.choice(task_types, p=type_weights))
+                    spec = TASK_TYPES[task_type]
+                    size_kb = attribute_rng.uniform(*spec["size_range_kb"])
+                    deadline_ms = attribute_rng.uniform(*spec["deadline_range_ms"])
+                    cpu_demand = 0.5 * spec["cpu_demand_factor"] * attribute_rng.uniform(0.8, 1.2)
+                    task_id += 1
+                    events.append(ScheduledTask(
+                        task_id=task_id,
+                        size_kb=round(size_kb, 2),
+                        cpu_demand_cycles=round(cpu_demand, 4),
+                        deadline_ms=round(deadline_ms, 2),
+                        task_type=task_type,
+                        priority=spec["priority"],
+                        arrival_time=round(arrival_time, 6),
+                        service_id=service_id,
+                        instance_ids=instance_ids,
+                        observation_timestamp_ms=source_timestamp,
+                        arrival_rate_calls_per_second=observed_rate,
+                        observed_mcr_calls_per_second=(
+                            source_observations[0][1] if len(source_observations) == 1 else None
+                        ),
+                        source_observations=source_observations,
+                    ))
+        events.sort(key=lambda event: (event.arrival_time, event.task_id))
+        metadata = {
+            "input_filename": self.csv_path.name,
+            "input_path": str(self.csv_path),
+            "input_sha256": self._sha256(self.csv_path),
+            "selected_metric": METRIC,
+            "selected_services": sorted({item.service_id for item in observations}),
+            "selected_service_instance_count": len(
+                {(item.service_id, item.instance_id) for item in observations}
+            ),
+            "source_timestamp_range_ms": [int(timestamps[0]), int(timestamps[-1])],
+            "simulation_time_range_ms": [start_ms, end_ms],
+            "arrival_model": (
+                "Poisson per 60-second source bucket; expected arrivals = "
+                "rate_per_second * bucket_ms / 1000; event times uniform within bucket, "
+                "equivalent to sampling the homogeneous Poisson process at the simulation interval"
+            ),
+            "interpretation_mode": self.interpretation_mode,
+            "interpretation_assumption": INTERPRETATIONS[self.interpretation_mode],
+            "simulation_interval_ms": self.interval_ms,
+            "task_generation_configuration": TASK_CONFIG,
+            "one_sampled_rpc_arrival_is_one_synthetic_mec_task": True,
+            "service_and_instance_ids_are_provenance_only": True,
+            "Alibaba_containers_mapped_to_simulator_entities": False,
+            "workload_seed": self.workload_seed,
+            "task_attribute_seed": self.task_attribute_seed,
+            "simulation_seed": self.simulation_seed,
+            "missing_bucket_policy": "fail on missing global or service/timestamp bucket; no zero fill or interpolation",
+            "instance_observation_policy": (
+                "Use only instance rows present in each source bucket; absent instance rows are "
+                "not interpolated or explicitly zero-filled"
+            ),
+            "trace_end_policy": "stop at end; no wrap",
+            "raw_observation_count": len(observations),
+            "generated_task_count": len(events),
+        }
+        return WorkloadSchedule(
+            events=tuple(events), observations=tuple(observations),
+            start_ms=start_ms, end_ms=end_ms, interval_ms=self.interval_ms,
+            metadata_json=json.dumps(metadata, sort_keys=True),
         )
 
-    def __repr__(self) -> str:
-        return (
-            f"TracePlayer(loaded={self._trace is not None}, "
-            f"services={len(self._services)}, "
-            f"tasks_generated={self._task_counter})"
-        )
+    @staticmethod
+    def expected_arrivals(observed_mcr: float, interval_ms: float) -> float:
+        return observed_mcr * interval_ms / 1000.0
+
+    @staticmethod
+    def _sha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()

@@ -39,7 +39,7 @@ import sys, os, csv, argparse
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 # Reuse the baseline's environment builder so the comparison is apples-to-apples.
-from experiments.run_baselines import make_env, NUM_SERVERS, SEED
+from experiments.run_baselines import make_env, build_workload_schedule, NUM_SERVERS, SEED, USE_TRACE, EPISODE_LEN
 from agents.llm_agent import LLMAgent
 from agents.hybrid_agent import HybridAgent
 from evaluation.metrics import MetricsTracker, EpisodeResult
@@ -153,8 +153,8 @@ def main():
         print(f"\n[!] No policy checkpoint at {POLICY_CKPT}")
         print("    Run:  python experiments/train_policy.py   (needed for HybridAgent)\n")
 
-    env = make_env(seed=SEED)
-    print(f"Environment: {NUM_SERVERS} servers, {env.episode_length} steps/episode")
+    workload_schedule = build_workload_schedule(SEED) if USE_TRACE else None
+    print(f"Environment: {NUM_SERVERS} servers, {EPISODE_LEN} steps/episode")
     print(f"Model: {args.model} | episodes/agent: {args.episodes}\n")
 
     wanted = [a.strip().lower() for a in args.agents.split(",") if a.strip()]
@@ -162,6 +162,7 @@ def main():
 
     if "llm" in wanted:
         print("\nRunning LLMAgent (zero-shot)...")
+        env = make_env(seed=SEED, workload_schedule=workload_schedule)
         llm = LLMAgent(num_servers=NUM_SERVERS, model=args.model,
                        min_call_interval_s=args.throttle, cache_path=cache_path)
         tracker = run_agent(llm, env, args.episodes)
@@ -172,6 +173,7 @@ def main():
 
     if "hybrid" in wanted:
         print("\nRunning HybridAgent (LLM + PolicyNetwork)...")
+        env = make_env(seed=SEED, workload_schedule=workload_schedule)
         hybrid = HybridAgent(
             num_servers=NUM_SERVERS,
             groq_model=args.model,

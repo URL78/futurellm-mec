@@ -71,6 +71,12 @@ class MobileDevice:
         Generate arriving tasks for the current time window.
         Called by the environment each timestep.
         """
+        schedule = getattr(self.task_generator, "schedule", None)
+        if schedule is not None:
+            remaining_ms = schedule.end_ms - self.current_time_ms
+            if remaining_ms <= 0:
+                return []
+            dt_ms = min(dt_ms, remaining_ms)
         tasks = self.task_generator.generate_batch(self.current_time_ms, dt_ms)
         return tasks
 
