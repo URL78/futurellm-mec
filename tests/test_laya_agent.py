@@ -89,12 +89,15 @@ def test_state_adapter_uses_actual_supported_fields_and_semantics(simulator_stat
 @pytest.mark.parametrize("label,action", CHOICE_TO_ACTION.items())
 def test_all_named_choices_map_explicitly(label, action, simulator_state):
     model = FakeModel(label)
-    agent = LAYAAgent(model_loader=lambda *a, **kw: model)
+    agent = LAYAAgent(model_loader=lambda *a, **kw: model, capture_input_snapshot=True)
     assert agent.decide(simulator_state) == action
     assert ACTION_TO_CHOICE[action] == label
     assert agent.last_decision["valid_laya_decision"] is True
     assert set(agent.last_decision["probabilities"]) == set(CHOICE_TO_ACTION)
     assert agent.last_decision["answer_confidence"] == 0.8
+    assert agent.last_input_snapshot["system_one_state_argument"] == model.calls[0][0]
+    assert agent.last_input_snapshot["questions_argument"] == model.calls[0][1]
+    assert agent.last_input_snapshot["serialized_payload"] == model.calls[0][0]["text"]
 
 
 @pytest.mark.parametrize("label,action", CHOICE_TO_ACTION.items())
@@ -182,12 +185,13 @@ def test_inference_latency_is_recorded_separately(simulator_state):
 def test_ordered_criteria_uses_supplied_order_without_changing_choice_mapping(simulator_state):
     labels = ["Edge4", "Edge3", "Edge2", "Edge1", "Local"]
     model = FakeModel("Edge2")
-    agent = LAYAAgent(model_loader=lambda *a, **kw: model)
+    agent = LAYAAgent(model_loader=lambda *a, **kw: model, capture_input_snapshot=True)
     assert agent.decide_with_criteria(
         simulator_state, {label: label for label in labels}
     ) == 2
     assert list(model.calls[0][1]["destination"]["criteria"]) == labels
     assert agent.last_decision["criteria_order"] == labels
+    assert agent.last_input_snapshot["questions_argument"] == model.calls[0][1]
 
 
 def test_ordered_criteria_rejects_missing_label_before_loading(simulator_state):
@@ -259,10 +263,15 @@ def test_standalone_action_mapping_validation():
 
 def test_validation_orchestrator_writes_all_artifacts_with_fake_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(inference_validation, "check_laya_dependency", lambda: None)
+    models = []
+    def fake_laya_factory(**kwargs):
+        model = FakeModel("Edge2")
+        models.append(model)
+        return LAYAAgent(**kwargs, model_loader=lambda *a, **kw: model)
     monkeypatch.setattr(
         inference_validation,
         "LAYAAgent",
-        lambda **kwargs: LAYAAgent(**kwargs, model_loader=lambda *a, **kw: FakeModel("Edge2")),
+        fake_laya_factory,
     )
     args = type("Args", (), {
         "model": "test-fake-only",
@@ -276,7 +285,7 @@ def test_validation_orchestrator_writes_all_artifacts_with_fake_runtime(tmp_path
     })()
     output_dir = inference_validation.run_validation(args)
     assert {p.name for p in output_dir.iterdir()} == {
-        "validation_metadata.json", "repeatability_results.csv",
+        "validation_metadata.json", "input_snapshot.json", "repeatability_results.csv",
         "state_sensitivity_results.csv", "option_order_results.csv",
         "latency_summary.json", "validation_report.md",
     }
@@ -288,6 +297,27 @@ def test_validation_orchestrator_writes_all_artifacts_with_fake_runtime(tmp_path
     with (output_dir / "option_order_results.csv").open(newline="", encoding="utf-8") as handle:
         assert len(list(csv.DictReader(handle))) == 5 * 30
     assert "no Alibaba trace" in (output_dir / "validation_report.md").read_text(encoding="utf-8")
+    import json
+    with (output_dir / "input_snapshot.json").open(encoding="utf-8") as handle:
+        snapshot = json.load(handle)
+    calls = models[0].calls
+    base_call = calls[1]  # warm-up is call 0; repeatability prediction 1 is call 1
+    base_snapshot = snapshot["base_repeatability_input"]
+    assert base_snapshot["passed_to_system_one"] is True
+    assert base_snapshot["system_one_state_argument"] == base_call[0]
+    assert base_snapshot["questions_argument"] == base_call[1]
+    assert base_snapshot["question"] == base_call[1]["destination"]
+    assert base_snapshot["serialized_payload"] == base_call[0]["text"]
+    assert base_snapshot["task_attributes"] == base_snapshot["original_simulator_state"]["task"]
+    assert len(base_snapshot["edge_server_states"]) == 4
+    assert len(snapshot["state_sensitivity_representative_inputs"]) == 12
+    assert len(snapshot["option_order_representative_inputs"]) == 5
+    sensitivity_call = calls[1 + 30]
+    first_probe = snapshot["state_sensitivity_representative_inputs"][0]["input_snapshot"]
+    assert first_probe["system_one_state_argument"] == sensitivity_call[0]
+    first_order_call = calls[1 + 30 + 12 * 30]
+    first_order = snapshot["option_order_representative_inputs"][0]["input_snapshot"]
+    assert first_order["questions_argument"] == first_order_call[1]
 
 
 def test_missing_laya_dependency_has_actionable_error(monkeypatch):

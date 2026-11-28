@@ -359,6 +359,7 @@ def run_validation(args) -> Path:
         device=args.device,
         backend=args.backend,
         fallback_action=args.fallback_action,
+        capture_input_snapshot=True,
     )
     from agents.laya_agent import structured_state
     base_structured = structured_state(actual_state)
@@ -376,12 +377,16 @@ def run_validation(args) -> Path:
         })
 
     repeat_rows = []
+    base_input_snapshot = None
     for index in range(args.repeats):
         agent.decide(actual_state)
         repeat_rows.append(_answer_row({"repeat_index": index + 1}, agent.last_decision))
+        if index == 0:
+            base_input_snapshot = copy.deepcopy(agent.last_input_snapshot)
     repeat_stats = repeatability_summary(repeat_rows)
 
     sensitivity_rows = []
+    sensitivity_input_snapshots = []
     probe_specs = build_sensitivity_probes(base_structured)
     # Each call reuses the same production state conversion/inference adapter.
     for probe in probe_specs:
@@ -407,9 +412,18 @@ def run_validation(args) -> Path:
                 "factor": factor, "condition": condition, "probe_value": value,
                 "repeat_index": repeat_index + 1, "synthetic_probe": True,
             }, agent.last_decision))
+            if repeat_index == 0:
+                sensitivity_input_snapshots.append({
+                    "factor": factor,
+                    "condition": condition,
+                    "probe_value": value,
+                    "synthetic_probe": True,
+                    "input_snapshot": copy.deepcopy(agent.last_input_snapshot),
+                })
     sensitivity_deltas = _paired_probability_deltas(sensitivity_rows)
 
     order_rows = []
+    option_order_input_snapshots = []
     order_definitions = build_option_orders(args.seed)
     for order_name, labels in order_definitions:
         ordered_criteria = {label: DESTINATION_CRITERIA[label] for label in labels}
@@ -424,6 +438,12 @@ def run_validation(args) -> Path:
                 "selected_position_one_based": labels.index(selected) + 1 if selected in labels else None,
                 "repeat_index": repeat_index + 1,
             }, decision))
+            if repeat_index == 0:
+                option_order_input_snapshots.append({
+                    "order_name": order_name,
+                    "labels_in_order": list(labels),
+                    "input_snapshot": copy.deepcopy(agent.last_input_snapshot),
+                })
     option_order_summary = summarize_option_orders(order_rows)
 
     package_version = None
@@ -505,6 +525,16 @@ def run_validation(args) -> Path:
         "agent_episode_summary": agent.episode_summary(),
     }
     _json_dump(output_dir / "validation_metadata.json", metadata)
+    _json_dump(output_dir / "input_snapshot.json", {
+        "schema_version": "laya-input-snapshot-v1",
+        "capture_note": (
+            "Arguments copied by LAYAAgent immediately before system_one. "
+            "The original numeric ndarray is represented with its dtype, shape, and exact values."
+        ),
+        "base_repeatability_input": base_input_snapshot,
+        "state_sensitivity_representative_inputs": sensitivity_input_snapshots,
+        "option_order_representative_inputs": option_order_input_snapshots,
+    })
 
     repeat_fields = ["repeat_index", "selected_destination", "model_choice_raw",
                      "valid_laya_decision", "fallback_used", "fallback_reason",
@@ -670,6 +700,7 @@ comparing the target hardware measurements with the intended decision deadlines.
 Output directory: `{output_dir}`
 
 - `validation_metadata.json`
+- `input_snapshot.json` — captured simulator state, structured input, exact question/options/order, and serialized `system_one` payload for the base call, one representative of each sensitivity condition, and each option order.
 - `repeatability_results.csv`
 - `state_sensitivity_results.csv`
 - `option_order_results.csv`

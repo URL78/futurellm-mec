@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 from importlib.util import find_spec
+import copy
 import json
 import os
 import time
@@ -132,6 +133,27 @@ def structured_state(state: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"Simulator state is missing or has invalid LAYA fields: {exc}") from exc
 
 
+def _snapshot_value(value: Any) -> Any:
+    """Convert the returned state to JSON while retaining ndarray type/shape."""
+    if isinstance(value, dict):
+        return {str(key): _snapshot_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_snapshot_value(item) for item in value]
+    if hasattr(value, "tolist") and hasattr(value, "dtype") and hasattr(value, "shape"):
+        return {
+            "__type__": "numpy.ndarray",
+            "dtype": str(value.dtype),
+            "shape": list(value.shape),
+            "values": _snapshot_value(value.tolist()),
+        }
+    if hasattr(value, "item") and callable(value.item):
+        try:
+            return value.item()
+        except (ValueError, TypeError):
+            pass
+    return value
+
+
 def check_laya_dependency() -> None:
     """Fail early with an actionable message, without importing/loading weights."""
     try:
@@ -157,6 +179,7 @@ class LAYAAgent(BaseAgent):
         backend: str | None = None,
         fallback_action: int | None = None,
         model_loader=None,
+        capture_input_snapshot: bool = False,
     ):
         if num_servers != 4:
             raise ValueError("This LAYA destination schema is defined for exactly four edge servers")
@@ -171,6 +194,7 @@ class LAYAAgent(BaseAgent):
             raise ValueError("fallback_action must be an integer from 0 to 4")
         self.fallback_action = fallback
         self._model_loader = model_loader
+        self.capture_input_snapshot = bool(capture_input_snapshot)
         self._model = None
         self._load_attempted = False
         self.model_load_latency_ms: float | None = None
@@ -185,6 +209,7 @@ class LAYAAgent(BaseAgent):
         self.model_failures = 0
         self.last_inference_latency_ms: float | None = None
         self.last_decision: dict[str, Any] | None = None
+        self.last_input_snapshot: dict[str, Any] | None = None
 
     def reset(self) -> None:
         # Preserve the loaded model across episodes, reset only episode counters.
@@ -242,6 +267,9 @@ class LAYAAgent(BaseAgent):
         probabilities = {label: None for label in CHOICE_TO_ACTION}
         confidence = None
         answer_confidence = None
+        original_state_snapshot = (
+            _snapshot_value(copy.deepcopy(state)) if self.capture_input_snapshot else None
+        )
         structured = structured_state(state)
         model = self._load_model_once()
         question = dict(QUESTION)
@@ -250,9 +278,26 @@ class LAYAAgent(BaseAgent):
             # LAYA's public input contract is a state mapping with a text field;
             # the content is compact JSON of the structured, named simulator fields.
             model_state = {"text": json.dumps(structured, separators=(",", ":"), ensure_ascii=False)}
+            questions = {QUESTION_ID: question}
+            self.last_input_snapshot = {
+                "passed_to_system_one": False,
+                "original_simulator_state": original_state_snapshot,
+                "task_attributes": copy.deepcopy(original_state_snapshot.get("task", {})),
+                "device_state": copy.deepcopy(original_state_snapshot.get("device", {})),
+                "edge_server_states": copy.deepcopy(original_state_snapshot.get("servers", [])),
+                "network_channel_state": copy.deepcopy(original_state_snapshot.get("channel", {})),
+                "structured_laya_state": copy.deepcopy(structured),
+                "question_id": QUESTION_ID,
+                "question": copy.deepcopy(question),
+                "questions_argument": copy.deepcopy(questions),
+                "system_one_state_argument": copy.deepcopy(model_state),
+                "serialized_payload": model_state["text"],
+            } if self.capture_input_snapshot else None
+            if self.last_input_snapshot is not None:
+                self.last_input_snapshot["passed_to_system_one"] = True
             started = time.perf_counter_ns()
             try:
-                result = model.system_one(model_state, {QUESTION_ID: question})
+                result = model.system_one(model_state, questions)
             except Exception as exc:
                 self.last_inference_latency_ms = (time.perf_counter_ns() - started) / 1_000_000.0
                 self.model_failures += 1
@@ -286,6 +331,7 @@ class LAYAAgent(BaseAgent):
                     confidence = None
                     answer_confidence = None
         else:
+            self.last_input_snapshot = None
             probabilities = {label: None for label in CHOICE_TO_ACTION}
             confidence = None
             answer_confidence = None
