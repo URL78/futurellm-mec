@@ -6,7 +6,9 @@ from agents.laya_agent import (
     ACTION_TO_CHOICE,
     CHOICE_TO_ACTION,
     LAYAAgent,
+    action_to_choice,
     check_laya_dependency,
+    choice_to_action,
     structured_state,
 )
 from agents.greedy_agent import GreedyAgent
@@ -15,6 +17,14 @@ from agents.round_robin_agent import RoundRobinAgent
 from simulator.edge_server import Task
 from simulator.environment import MECEnvironment
 from experiments.run_baselines import run_agent
+from experiments.validate_laya_inference import (
+    build_option_orders,
+    build_sensitivity_probes,
+    repeatability_summary,
+    summarize_latencies,
+    validate_action_mapping,
+)
+import experiments.validate_laya_inference as inference_validation
 
 
 @pytest.fixture
@@ -51,7 +61,13 @@ class FakeModel:
         self.calls.append((state, questions))
         if self.error:
             raise self.error
-        return {"answers": {"destination": {"choice": self.choice}}}
+        return {"answers": {"destination": {
+            "choice": self.choice,
+            "probabilities": {label: (0.8 if label == self.choice else 0.05)
+                              for label in CHOICE_TO_ACTION},
+            "confidence": 0.9,
+            "answer_confidence": 0.8,
+        }}}
 
 
 def test_state_adapter_uses_actual_supported_fields_and_semantics(simulator_state):
@@ -77,6 +93,26 @@ def test_all_named_choices_map_explicitly(label, action, simulator_state):
     assert agent.decide(simulator_state) == action
     assert ACTION_TO_CHOICE[action] == label
     assert agent.last_decision["valid_laya_decision"] is True
+    assert set(agent.last_decision["probabilities"]) == set(CHOICE_TO_ACTION)
+    assert agent.last_decision["answer_confidence"] == 0.8
+
+
+@pytest.mark.parametrize("label,action", CHOICE_TO_ACTION.items())
+def test_mapping_utilities_are_bidirectional(label, action):
+    assert choice_to_action(label) == action
+    assert action_to_choice(action) == label
+
+
+@pytest.mark.parametrize("label", ["Edge0", "Edge5", "", None])
+def test_mapping_rejects_invalid_or_missing_labels(label):
+    with pytest.raises(ValueError):
+        choice_to_action(label)
+
+
+@pytest.mark.parametrize("action", [-1, 5, 1.0, True, None])
+def test_mapping_rejects_invalid_action_indices(action):
+    with pytest.raises(ValueError):
+        action_to_choice(action)
 
 
 @pytest.mark.parametrize("response", [None, {}, {"answers": {}},
@@ -108,6 +144,17 @@ def test_model_load_failure_is_counted_and_uses_fallback(simulator_state):
     assert agent.episode_summary()["model_load_error"] == "RuntimeError: checkpoint load failed"
 
 
+def test_inference_exception_is_counted_and_uses_fallback(simulator_state):
+    agent = LAYAAgent(
+        fallback_action=1,
+        model_loader=lambda *a, **kw: FakeModel(error=RuntimeError("inference failed")),
+    )
+    assert agent.decide(simulator_state) == 1
+    assert agent.last_decision["fallback_used"] is True
+    assert agent.last_decision["inference_latency_ms"] is not None
+    assert agent.model_failures == 1
+
+
 def test_lazy_model_load_and_reuse_across_decisions_and_reset(simulator_state):
     created = []
     def loader(*args, **kwargs):
@@ -130,6 +177,117 @@ def test_inference_latency_is_recorded_separately(simulator_state):
     assert agent.last_decision["inference_latency_ms"] is not None
     assert agent.last_decision["inference_latency_ms"] >= 0
     assert agent.last_decision["model_id"] == "convaiinnovations/laya"
+
+
+def test_ordered_criteria_uses_supplied_order_without_changing_choice_mapping(simulator_state):
+    labels = ["Edge4", "Edge3", "Edge2", "Edge1", "Local"]
+    model = FakeModel("Edge2")
+    agent = LAYAAgent(model_loader=lambda *a, **kw: model)
+    assert agent.decide_with_criteria(
+        simulator_state, {label: label for label in labels}
+    ) == 2
+    assert list(model.calls[0][1]["destination"]["criteria"]) == labels
+    assert agent.last_decision["criteria_order"] == labels
+
+
+def test_ordered_criteria_rejects_missing_label_before_loading(simulator_state):
+    loads = []
+    agent = LAYAAgent(model_loader=lambda *a, **kw: loads.append(True))
+    with pytest.raises(ValueError, match="each of the five"):
+        agent.decide_with_criteria(simulator_state, {"Local": "only one"})
+    assert loads == []
+
+
+def test_validation_utilities_report_repeatability_and_latency():
+    summary = repeatability_summary([
+        {"selected_destination": "Edge1", "valid_laya_decision": True,
+         "prob_Local": 0.1, "prob_Edge1": 0.6, "prob_Edge2": 0.1,
+         "prob_Edge3": 0.1, "prob_Edge4": 0.1},
+        {"selected_destination": "Edge1", "valid_laya_decision": True,
+         "prob_Local": 0.2, "prob_Edge1": 0.5, "prob_Edge2": 0.1,
+         "prob_Edge3": 0.1, "prob_Edge4": 0.1},
+        {"selected_destination": "Local", "valid_laya_decision": False},
+    ])
+    assert summary["valid_decision_agreement_rate"] == 1.0
+    assert summary["fallback_predictions"] == 1
+    assert summary["probability_variation_identical_input"]["Edge1"]["range_percentage_points"] == pytest.approx(10.0)
+    latency = summarize_latencies([10.0, 20.0, 30.0])
+    assert latency["mean_ms"] == 20.0
+    assert latency["median_ms"] == 20.0
+    assert latency["std_sample_ms"] == pytest.approx(10.0)
+    assert summarize_latencies([])["count"] == 0
+
+
+def test_option_orders_are_seeded_unique_and_include_original_reverse():
+    first = build_option_orders(4201)
+    assert first == build_option_orders(4201)
+    assert len({order for _, order in first}) == 5
+    assert first[0][1] == tuple(CHOICE_TO_ACTION)
+    assert first[1][1] == tuple(reversed(tuple(CHOICE_TO_ACTION)))
+
+
+def test_sensitivity_probes_change_only_the_named_structured_field(simulator_state):
+    base = structured_state(simulator_state)
+    probes = build_sensitivity_probes(base)
+    assert len(probes) == 12
+    for probe in probes:
+        changed = []
+        def walk(left, right, prefix=""):
+            if isinstance(left, dict) and isinstance(right, dict):
+                for key in left:
+                    walk(left[key], right[key], f"{prefix}.{key}" if prefix else key)
+            elif isinstance(left, list) and isinstance(right, list):
+                for index, (left_item, right_item) in enumerate(zip(left, right)):
+                    walk(left_item, right_item, f"{prefix}.{index}")
+            elif left != right:
+                changed.append(prefix)
+        walk(base, probe["probe_state"])
+        expected = {
+            "edge1_queue_length": "servers.0.waiting_queue_tasks",
+            "edge1_estimated_wait_ms": "servers.0.estimated_wait_ms",
+            "channel_quality": "network.channel_quality",
+            "input_size_kb": "task.input_size_kb",
+            "cpu_demand_billions_cycles": "task.cpu_demand_billions_cycles",
+            "deadline_ms": "task.deadline_ms",
+        }[probe["factor"]]
+        assert changed == [expected]
+
+
+def test_standalone_action_mapping_validation():
+    assert validate_action_mapping() == CHOICE_TO_ACTION
+
+
+def test_validation_orchestrator_writes_all_artifacts_with_fake_runtime(tmp_path, monkeypatch):
+    monkeypatch.setattr(inference_validation, "check_laya_dependency", lambda: None)
+    monkeypatch.setattr(
+        inference_validation,
+        "LAYAAgent",
+        lambda **kwargs: LAYAAgent(**kwargs, model_loader=lambda *a, **kw: FakeModel("Edge2")),
+    )
+    args = type("Args", (), {
+        "model": "test-fake-only",
+        "device": "cpu",
+        "backend": "fake",
+        "repeats": 30,
+        "warmup": 1,
+        "output_dir": tmp_path / "validation-output",
+        "seed": 17,
+        "fallback_action": 0,
+    })()
+    output_dir = inference_validation.run_validation(args)
+    assert {p.name for p in output_dir.iterdir()} == {
+        "validation_metadata.json", "repeatability_results.csv",
+        "state_sensitivity_results.csv", "option_order_results.csv",
+        "latency_summary.json", "validation_report.md",
+    }
+    import csv
+    with (output_dir / "repeatability_results.csv").open(newline="", encoding="utf-8") as handle:
+        assert len(list(csv.DictReader(handle))) == 30
+    with (output_dir / "state_sensitivity_results.csv").open(newline="", encoding="utf-8") as handle:
+        assert len(list(csv.DictReader(handle))) == 12 * 30
+    with (output_dir / "option_order_results.csv").open(newline="", encoding="utf-8") as handle:
+        assert len(list(csv.DictReader(handle))) == 5 * 30
+    assert "no Alibaba trace" in (output_dir / "validation_report.md").read_text(encoding="utf-8")
 
 
 def test_missing_laya_dependency_has_actionable_error(monkeypatch):

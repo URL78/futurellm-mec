@@ -226,10 +226,15 @@ def run_agent(agent, env, num_episodes: int, phase3_output_root=None,
                         "w", newline="", encoding="utf-8") as output:
                     fields = ["task_id", "action", "selected_destination", "valid_laya_decision",
                               "model_choice_raw", "fallback_used", "fallback_reason", "inference_latency_ms",
-                              "decision_wall_latency_ms", "model_id", "device", "backend"]
+                              "decision_wall_latency_ms", "probabilities", "confidence",
+                              "answer_confidence", "criteria_order", "model_id", "device", "backend"]
                     writer = csv.DictWriter(output, fieldnames=fields)
                     writer.writeheader()
-                    writer.writerows(laya_decision_rows)
+                    for decision_row in laya_decision_rows:
+                        row = dict(decision_row)
+                        row["probabilities"] = json.dumps(row.get("probabilities"), sort_keys=True)
+                        row["criteria_order"] = json.dumps(row.get("criteria_order"))
+                        writer.writerow(row)
                 with (collector.output_dir / "laya_agent_summary.json").open(
                         "w", encoding="utf-8") as output:
                     json.dump(agent.episode_summary(), output, indent=2, sort_keys=True)

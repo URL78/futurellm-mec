@@ -52,6 +52,21 @@ QUESTION = {
 }
 
 
+def choice_to_action(choice: str) -> int:
+    """Return the explicit simulator action for a named LAYA choice."""
+    try:
+        return CHOICE_TO_ACTION[choice]
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"Invalid LAYA destination choice: {choice!r}") from exc
+
+
+def action_to_choice(action: int) -> str:
+    """Return the named destination for a valid simulator action index."""
+    if isinstance(action, bool) or not isinstance(action, int) or action not in ACTION_TO_CHOICE:
+        raise ValueError(f"Invalid simulator action index: {action!r}")
+    return ACTION_TO_CHOICE[action]
+
+
 def structured_state(state: dict[str, Any]) -> dict[str, Any]:
     """Copy only the current returned state fields supported by Stage F3.
 
@@ -208,21 +223,36 @@ class LAYAAgent(BaseAgent):
         return self._model
 
     def decide(self, state: dict[str, Any]) -> int:
+        return self.decide_with_criteria(state, DESTINATION_CRITERIA)
+
+    def decide_with_criteria(self, state: dict[str, Any], criteria: dict[str, str]) -> int:
+        """Run the same typed-choice path with a supplied label order.
+
+        This is exposed for controlled option-order validation; production
+        ``decide`` always uses the canonical criteria order above.
+        """
+        if set(criteria) != set(CHOICE_TO_ACTION) or len(criteria) != 5:
+            raise ValueError("Choice criteria must contain each of the five LAYA labels exactly once")
         self.total_decisions += 1
         self.last_inference_latency_ms = None
         selected = None
         valid = False
         error = None
         raw_choice = None
+        probabilities = {label: None for label in CHOICE_TO_ACTION}
+        confidence = None
+        answer_confidence = None
         structured = structured_state(state)
         model = self._load_model_once()
+        question = dict(QUESTION)
+        question["criteria"] = dict(criteria)
         if model is not None:
             # LAYA's public input contract is a state mapping with a text field;
             # the content is compact JSON of the structured, named simulator fields.
             model_state = {"text": json.dumps(structured, separators=(",", ":"), ensure_ascii=False)}
             started = time.perf_counter_ns()
             try:
-                result = model.system_one(model_state, {QUESTION_ID: QUESTION})
+                result = model.system_one(model_state, {QUESTION_ID: question})
             except Exception as exc:
                 self.last_inference_latency_ms = (time.perf_counter_ns() - started) / 1_000_000.0
                 self.model_failures += 1
@@ -232,12 +262,33 @@ class LAYAAgent(BaseAgent):
                 try:
                     raw_choice = result["answers"][QUESTION_ID]["choice"]
                     selected = raw_choice
+                    answer = result["answers"][QUESTION_ID]
+                    raw_probabilities = answer.get("probabilities")
+                    probabilities = {
+                        label: (float(raw_probabilities[label])
+                                if isinstance(raw_probabilities, dict)
+                                and isinstance(raw_probabilities.get(label), (int, float))
+                                else None)
+                        for label in CHOICE_TO_ACTION
+                    }
+                    confidence = answer.get("confidence")
+                    answer_confidence = answer.get("answer_confidence")
+                    confidence = float(confidence) if isinstance(confidence, (int, float)) else None
+                    answer_confidence = (float(answer_confidence)
+                                         if isinstance(answer_confidence, (int, float)) else None)
                     valid = isinstance(selected, str) and selected in CHOICE_TO_ACTION
                     if not valid:
                         error = "invalid_choice_label"
                 except (KeyError, TypeError, AttributeError):
                     error = "malformed_or_missing_choice_response"
                     selected = None
+                    probabilities = {label: None for label in CHOICE_TO_ACTION}
+                    confidence = None
+                    answer_confidence = None
+        else:
+            probabilities = {label: None for label in CHOICE_TO_ACTION}
+            confidence = None
+            answer_confidence = None
 
         if valid:
             action = CHOICE_TO_ACTION[selected]
@@ -255,6 +306,10 @@ class LAYAAgent(BaseAgent):
             "action": action,
             "selected_destination": selected,
             "model_choice_raw": raw_choice if isinstance(raw_choice, (str, int, float, bool)) else None,
+            "probabilities": probabilities,
+            "confidence": confidence,
+            "answer_confidence": answer_confidence,
+            "criteria_order": list(criteria),
             "valid_laya_decision": valid,
             "fallback_used": not valid,
             "fallback_reason": error or ("model_load_failed" if model is None else None),
