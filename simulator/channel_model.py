@@ -38,6 +38,7 @@ class ChannelModel:
         self.noise_factor = noise_factor
         self.propagation_delay_ms = propagation_delay_ms
         self._current_quality: float = 1.0   # 0.0 (bad) to 1.0 (perfect)
+        self._seed = seed
         self._rng = random.Random(seed)
 
     def transfer_time_ms(self, size_kb: float) -> float:
@@ -68,6 +69,7 @@ class ChannelModel:
 
     def reset(self):
         self._current_quality = 1.0
+        self._rng = random.Random(self._seed)
 
     @property
     def current_quality(self) -> float:

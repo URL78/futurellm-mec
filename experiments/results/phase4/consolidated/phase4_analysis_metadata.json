@@ -1,0 +1,188 @@
+{
+  "created_utc": "2026-11-24T12:36:41.399709+00:00",
+  "analysis_script": "E:\\futurellm-mec\\experiments\\results\\phase4\\consolidated\\analyze_phase4.py",
+  "analysis_script_sha256": "6ffe30744bd1a602de06133f8f82270f46d6ff6911e0b0c3a9488728b05b6931",
+  "project_root": "E:\\futurellm-mec",
+  "source_stage_artifacts": {
+    "A": {
+      "experiment_directory": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-baselines-20261124T073129.248283Z",
+      "experiment_id": "phase4-baselines-20261124T073129.248283Z",
+      "manifest_path": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-baselines-20261124T073129.248283Z\\experiment_matrix.json",
+      "manifest_sha256": "d545b4b7d96a2f2a4c2560e722341087107ab0496a852026f2dfae6743424956",
+      "validation_path": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-baselines-20261124T073129.248283Z\\stage_a_validation.json",
+      "validation_sha256": "e03f78f0af7e8c44ebec7e1df730c94061351a779f8c5c562b8b5bfc3b4a1acf",
+      "manifest_run_count": 9,
+      "manifest_configuration_count": 3,
+      "persisted_validation_pass": true
+    },
+    "B": {
+      "experiment_directory": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-stage-b-variable-transition-10pct-20261124\\phase4-baselines-20261124T074735.165925Z",
+      "experiment_id": "phase4-baselines-20261124T074735.165925Z",
+      "manifest_path": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-stage-b-variable-transition-10pct-20261124\\phase4-baselines-20261124T074735.165925Z\\experiment_matrix.json",
+      "manifest_sha256": "06114849db124ac7b9108b5e05714f589bfb2ab2b9f97862e1fe4d43e88ef518",
+      "validation_path": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-stage-b-variable-transition-10pct-20261124\\phase4-baselines-20261124T074735.165925Z\\stage_b_validation.json",
+      "validation_sha256": "b447d0705e812f46d873837575c8db608a3cbc9efeba39269313698bdbab2803",
+      "manifest_run_count": 18,
+      "manifest_configuration_count": 6,
+      "persisted_validation_pass": true
+    },
+    "C": {
+      "experiment_directory": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-stage-c-all-traces-40pct-20261124\\phase4-baselines-20261124T081221.365059Z",
+      "experiment_id": "phase4-baselines-20261124T081221.365059Z",
+      "manifest_path": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-stage-c-all-traces-40pct-20261124\\phase4-baselines-20261124T081221.365059Z\\experiment_matrix.json",
+      "manifest_sha256": "abcec3622c5303b07496395f71d8bcc6a343fe3e210907ed0145cd11c0ff2174",
+      "validation_path": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-stage-c-all-traces-40pct-20261124\\phase4-baselines-20261124T081221.365059Z\\stage_c_validation.json",
+      "validation_sha256": "561167d311315e58b98100b5b3af0ee98f19cb3a15271748d9971f80ae2b98dd",
+      "manifest_run_count": 27,
+      "manifest_configuration_count": 9,
+      "persisted_validation_pass": true
+    },
+    "D": {
+      "experiment_directory": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-stage-d-all-traces-70pct-20261124\\phase4-baselines-20261124T092932.354350Z",
+      "experiment_id": "phase4-baselines-20261124T092932.354350Z",
+      "manifest_path": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-stage-d-all-traces-70pct-20261124\\phase4-baselines-20261124T092932.354350Z\\experiment_matrix.json",
+      "manifest_sha256": "a95495971ab82b4d79957dd4a39accacdac5e3043071494f05150a6967bd721b",
+      "validation_path": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-stage-d-all-traces-70pct-20261124\\phase4-baselines-20261124T092932.354350Z\\stage_d_validation.json",
+      "validation_sha256": "5440e017335c8215b19e5b0c6259c9c0469ef1845a66410290f88e01d9dc1533",
+      "manifest_run_count": 27,
+      "manifest_configuration_count": 9,
+      "persisted_validation_pass": true
+    },
+    "E": {
+      "experiment_directory": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-stage-e-all-traces-85pct-20261124\\phase4-baselines-20261124T100942.683118Z",
+      "experiment_id": "phase4-baselines-20261124T100942.683118Z",
+      "manifest_path": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-stage-e-all-traces-85pct-20261124\\phase4-baselines-20261124T100942.683118Z\\experiment_matrix.json",
+      "manifest_sha256": "9e22097b8de5d90af08e3264e578436d548e8c2b36a88701d2a623f9554a3b7f",
+      "validation_path": "E:\\futurellm-mec\\experiments\\results\\phase4\\phase4-stage-e-all-traces-85pct-20261124\\phase4-baselines-20261124T100942.683118Z\\stage_e_validation.json",
+      "validation_sha256": "7b0434bb46576bd1637cc6aea6d151ca9637a2a7bed500f43f2667e02f6ea789",
+      "manifest_run_count": 18,
+      "manifest_configuration_count": 6,
+      "persisted_validation_pass": true
+    }
+  },
+  "stage_matrix": {
+    "A": {
+      "load_pct": 10,
+      "traces": [
+        "stable"
+      ],
+      "seeds": [
+        42,
+        43,
+        44
+      ],
+      "runs": 9
+    },
+    "B": {
+      "load_pct": 10,
+      "traces": [
+        "transition",
+        "variable"
+      ],
+      "seeds": [
+        42,
+        43,
+        44
+      ],
+      "runs": 18
+    },
+    "C": {
+      "load_pct": 40,
+      "traces": [
+        "stable",
+        "transition",
+        "variable"
+      ],
+      "seeds": [
+        42,
+        43,
+        44
+      ],
+      "runs": 27
+    },
+    "D": {
+      "load_pct": 70,
+      "traces": [
+        "stable",
+        "transition",
+        "variable"
+      ],
+      "seeds": [
+        42,
+        43,
+        44
+      ],
+      "runs": 27
+    },
+    "E": {
+      "load_pct": 85,
+      "traces": [
+        "stable",
+        "transition",
+        "variable"
+      ],
+      "seeds": [
+        42,
+        43
+      ],
+      "runs": 18
+    }
+  },
+  "total_runs": 99,
+  "unique_trace_load_policy_combinations": 36,
+  "paired_schedules": 33,
+  "policies": [
+    "RandomAgent",
+    "RoundRobinAgent",
+    "GreedyAgent"
+  ],
+  "target_loads_pct": [
+    10,
+    40,
+    70,
+    85
+  ],
+  "traces": [
+    "stable",
+    "variable",
+    "transition"
+  ],
+  "arrival_horizon_ms": 5400000.0,
+  "simulation_timestep_ms": 10.0,
+  "data_semantics": "Alibaba providerRPC_MCR is used as an external time-varying workload intensity signal; simulated MEC tasks and attributes are not Alibaba task records.",
+  "statistical_convention": "mean, sample standard deviation (ddof=1), observed min/max across available seeds; no significance claims",
+  "percentile_convention": "source episode summaries use NumPy linear percentile (Hyndman-Fan Type 7)",
+  "latency_population": "completed tasks only",
+  "throughput_denominator": "5,400-second arrival horizon; drain duration excluded",
+  "queue_definitions": "waiting queue occupancy, queue waiting durations, in-service counts, and CPU busy-time utilization are separate",
+  "energy_status": "unavailable/null; not plotted or interpreted",
+  "generated_plots": [
+    "plots\\load_policy_throughput.svg",
+    "plots\\load_policy_deadline_miss_ratio.svg",
+    "plots\\load_policy_waiting_expiration_ratio.svg",
+    "plots\\load_policy_response_p95_ms.svg",
+    "plots\\load_policy_response_p99_ms.svg",
+    "plots\\load_policy_queue_length.svg",
+    "plots\\load_policy_queue_wait.svg",
+    "plots\\load_policy_edge_cpu_utilization.svg",
+    "plots\\trace_arrival_completion_rate.svg",
+    "plots\\resource_cpu_utilization.svg",
+    "plots\\resource_p95_response.svg",
+    "plots\\resource_response_quantiles_85pct.svg",
+    "plots\\paired_deadline_miss.svg",
+    "plots\\paired_throughput.svg",
+    "plots\\paired_p95.svg",
+    "plots\\queue_first_vs_second_half.svg"
+  ],
+  "outputs": [
+    "phase4_master_run_inventory.csv",
+    "phase4_master_run_metrics.csv",
+    "phase4_paired_policy_comparison.csv",
+    "phase4_seed_statistics.csv",
+    "phase4_trace_comparison.csv",
+    "phase4_load_comparison.csv",
+    "phase4_resource_statistics.csv",
+    "phase4_queue_window_metrics.csv",
+    "phase4_validation_report.json"
+  ]
+}

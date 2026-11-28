@@ -1,0 +1,67 @@
+{
+  "result": "PASS",
+  "expected_runs_from_stage_matrix": 99,
+  "actual_unique_runs": 99,
+  "expected_trace_load_policy_combinations": 36,
+  "actual_trace_load_policy_combinations": 36,
+  "expected_paired_schedules": 33,
+  "actual_paired_schedules": 33,
+  "stage_run_counts": {
+    "A": 9,
+    "B": 18,
+    "C": 27,
+    "D": 27,
+    "E": 18
+  },
+  "stage_validations": [
+    {
+      "stage": "A",
+      "run_count": 9,
+      "persisted_validation_pass": true,
+      "task_provenance_pairing": true,
+      "timeseries_reconciliation": true,
+      "timeseries_verification": "all episode CSV rows streamed and matched run_metadata.actual_steps"
+    },
+    {
+      "stage": "B",
+      "run_count": 18,
+      "persisted_validation_pass": true,
+      "task_provenance_pairing": true,
+      "timeseries_reconciliation": true,
+      "timeseries_verification": "all episode CSV rows streamed and matched run_metadata.actual_steps"
+    },
+    {
+      "stage": "C",
+      "run_count": 27,
+      "persisted_validation_pass": true,
+      "task_provenance_pairing": true,
+      "timeseries_reconciliation": true,
+      "timeseries_verification": "all episode CSV rows streamed and matched run_metadata.actual_steps"
+    },
+    {
+      "stage": "D",
+      "run_count": 27,
+      "persisted_validation_pass": true,
+      "task_provenance_pairing": true,
+      "timeseries_reconciliation": true,
+      "timeseries_verification": "all episode CSV rows streamed and matched run_metadata.actual_steps"
+    },
+    {
+      "stage": "E",
+      "run_count": 18,
+      "persisted_validation_pass": true,
+      "task_provenance_pairing": true,
+      "timeseries_reconciliation": true,
+      "timeseries_verification": "all episode CSV rows streamed and matched run_metadata.actual_steps"
+    }
+  ],
+  "summary_lifecycle_partition_all_runs": true,
+  "schedule_sha256_equal_across_three_policies_all_configs": true,
+  "task_attribute_and_provenance_pairing": true,
+  "latency_population": "completed tasks only; source summary latency count equals completed task count per run",
+  "time_series_row_counts": "all 99 files streamed and row-count checked against metadata actual_steps; all matched",
+  "all_time_series_rows_match_recorded_steps": true,
+  "missing_metrics_policy": "null/blank values remain null; no missing value is replaced with zero",
+  "energy": "unavailable/null in all episode summaries; excluded from numeric comparisons",
+  "errors": []
+}

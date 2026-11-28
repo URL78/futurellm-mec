@@ -41,6 +41,8 @@ class Task:
     arrival_rate_calls_per_second: Optional[float] = None
     observed_mcr_calls_per_second: Optional[float] = None
     source_observations: tuple[tuple[str, float], ...] = ()
+    response_time_ms: Optional[float] = None
+    deadline_missed: Optional[bool] = None
 
 
 class EdgeServer:
@@ -75,11 +77,19 @@ class EdgeServer:
         # ── Metrics (accumulate across episode) ────────────────────
         self.tasks_completed: int = 0
         self.tasks_dropped: int = 0       # deadline missed
+        self.tasks_rejected: int = 0
+        self.tasks_expired: int = 0
+        self.last_expired_tasks: List[Task] = []
         self.total_latency_ms: float = 0.0
         self.current_time_ms: float = 0.0
-
-        if seed is not None:
-            random.seed(seed)
+        # Passive instrumentation: simulated CPU time consumed by the last
+        # step and cumulatively. These counters do not affect scheduling.
+        self.busy_time_last_step_ms: float = 0.0
+        self.total_busy_time_ms: float = 0.0
+        self.queue_area_last_step_task_ms: float = 0.0
+        self.total_queue_area_task_ms: float = 0.0
+        self._seed = seed
+        self._rng = random.Random(seed)
 
     # ──────────────────────────────────────────────────────────────
     # Core API
@@ -94,6 +104,7 @@ class EdgeServer:
         which server to use.
         """
         if len(self.queue) >= self.max_queue_length:
+            self.tasks_rejected += 1
             return False  # queue full — task must go elsewhere
 
         task.assigned_time = self.current_time_ms
@@ -115,6 +126,9 @@ class EdgeServer:
         """
         self.current_time_ms += time_step_ms
         completed = []
+        self.last_expired_tasks = []
+        self.busy_time_last_step_ms = 0.0
+        self.queue_area_last_step_task_ms = 0.0
         time_left = time_step_ms  # budget to spend this step
 
         while time_left > 0:
@@ -129,6 +143,8 @@ class EdgeServer:
             # Process current task
             if self.processing_remaining_ms <= time_left:
                 # Task finishes this step
+                elapsed = self.processing_remaining_ms
+                self.queue_area_last_step_task_ms += len(self.queue) * elapsed
                 time_left -= self.processing_remaining_ms
                 self.current_task.finish_time = self.current_time_ms - time_left
                 latency = self.current_task.finish_time - self.current_task.arrival_time
@@ -139,6 +155,7 @@ class EdgeServer:
                 self.processing_remaining_ms = 0.0
             else:
                 # Task continues into next step
+                self.queue_area_last_step_task_ms += len(self.queue) * time_left
                 self.processing_remaining_ms -= time_left
                 time_left = 0
 
@@ -149,9 +166,15 @@ class EdgeServer:
             if task_age_ms > task.deadline_ms:
                 expired.append(task)
                 self.tasks_dropped += 1
+                self.tasks_expired += 1
 
         for task in expired:
             self.queue.remove(task)
+
+        self.last_expired_tasks = expired
+        self.busy_time_last_step_ms = min(time_step_ms, max(0.0, time_step_ms - time_left))
+        self.total_busy_time_ms += self.busy_time_last_step_ms
+        self.total_queue_area_task_ms += self.queue_area_last_step_task_ms
 
         return completed
 
@@ -162,8 +185,16 @@ class EdgeServer:
         self.processing_remaining_ms = 0.0
         self.tasks_completed = 0
         self.tasks_dropped = 0
+        self.tasks_rejected = 0
+        self.tasks_expired = 0
+        self.last_expired_tasks = []
         self.total_latency_ms = 0.0
         self.current_time_ms = 0.0
+        self.busy_time_last_step_ms = 0.0
+        self.total_busy_time_ms = 0.0
+        self.queue_area_last_step_task_ms = 0.0
+        self.total_queue_area_task_ms = 0.0
+        self._rng = random.Random(self._seed)
 
     # ──────────────────────────────────────────────────────────────
     # State queries (used by MEC State Encoder)
@@ -233,7 +264,10 @@ class EdgeServer:
         """
         base_time_ms = (task.cpu_demand_cycles / self.cpu_speed_ghz) * 1000.0
         # Add a small noise term to simulate real-world variance
-        noise = random.gauss(0, base_time_ms * 0.05)
+        # Key the environment draw by executor and task so another policy's
+        # queueing decisions cannot shift this task's processing noise.
+        task_rng = random.Random(f"{self._seed}:edge:{self.server_id}:task:{task.task_id}")
+        noise = task_rng.gauss(0, base_time_ms * 0.05)
         return max(0.1, base_time_ms + noise)
 
     def __repr__(self) -> str:

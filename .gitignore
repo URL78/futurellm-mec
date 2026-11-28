@@ -28,3 +28,18 @@ Thumbs.db
 
 # ── Claude Code local settings ───────────────────────────
 .claude/
+
+# Local test/runtime artifacts
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# External datasets and extracted data
+data/external/cloud_fog/
+
+# Generated episode-level experiment outputs
+experiments/results/phase3/
+experiments/results/phase4/phase4-*/
+
+# Preserve consolidated Phase 4 results:
+# experiments/results/phase4/consolidated/

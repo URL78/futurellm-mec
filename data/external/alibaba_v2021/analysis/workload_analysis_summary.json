@@ -1,0 +1,116 @@
+{
+  "analyzed_file": "data\\alibaba_v2021\\filtered\\providerRPC_MCR_40_services_instance_preserving.csv",
+  "candidate_sha256": "5e0643396f852f75aeaf755b09fdf1cff5bd6c561dc092604479728878ff5b0d",
+  "schema": [
+    "timestamp",
+    "msname",
+    "msinstanceid",
+    "metric",
+    "value"
+  ],
+  "candidate_bytes": 34186534,
+  "verified_observation_rows": 202893,
+  "verified_services": 40,
+  "verified_global_timestamps": 90,
+  "timestamp_range_ms": [
+    0,
+    5340000
+  ],
+  "interval_ms": 60000,
+  "duration_minutes_endpoints": 89.0,
+  "instance_series_count": 2273,
+  "complete_90_bucket_instances": 2250,
+  "partial_instances": 23,
+  "missing_service_timestamp_pairs": 0,
+  "row_value_statistics_qps": {
+    "n": 202893,
+    "mean": 115.96871092973471,
+    "median": 35.05,
+    "min": 0.0,
+    "max": 989.3833333333333,
+    "stddev": 173.14680185338685,
+    "cv": 1.4930475683074227,
+    "p50": 35.05,
+    "p90": 435.73333333333335,
+    "p95": 475.9
+  },
+  "zero_observation_rows": 12150,
+  "zero_observation_pct": 5.988378110629741,
+  "raw_archives": [
+    {
+      "filename": "MSRTQps_0.tar.gz",
+      "size_bytes": 846329272
+    },
+    {
+      "filename": "MSRTQps_1.tar.gz",
+      "size_bytes": 794686318
+    },
+    {
+      "filename": "MSRTQps_2.tar.gz",
+      "size_bytes": 839953804
+    },
+    {
+      "filename": "MSRTQps_3.tar.gz",
+      "size_bytes": 847128080
+    },
+    {
+      "filename": "MSRTQps_4.tar.gz",
+      "size_bytes": 73072558
+    },
+    {
+      "filename": "MSRTQps_5.tar.gz",
+      "size_bytes": 840913709
+    },
+    {
+      "filename": "MSRTQps_6.tar.gz",
+      "size_bytes": 346311556
+    }
+  ],
+  "raw_row_count_existing_metadata_shards_0_2": 47471784,
+  "raw_rows_by_archive_existing_metadata": {
+    "MSRTQps_0.tar.gz": 15784548,
+    "MSRTQps_1.tar.gz": 15825376,
+    "MSRTQps_2.tar.gz": 15861860
+  },
+  "metric": "providerRPC_MCR",
+  "provenance_validation": {
+    "services": 40,
+    "global_timestamps": 90,
+    "missing_service_timestamp_pairs": 0,
+    "empty_instance_ids": 0,
+    "duplicate_observation_keys": 0,
+    "non_numeric_or_negative_values": 0
+  },
+  "representative_instances": [
+    {
+      "service_id": "0696938ae3212896c34626b3816d92ca5b0bed0cfda981adc7710d5dae189b6e",
+      "instance_id": "af0fbf2779b58e048ed066abf2e4074977e5238d23f9c9d3ddb81f72697c052c",
+      "coverage": 90,
+      "cv": 0.06697536188209353
+    },
+    {
+      "service_id": "38ed02ea6e27490052fbb063d70fd67ac1dcd39d6bee97fe7310cc4e55eddfa6",
+      "instance_id": "63230956e989bb3c9fbb49c3fd0e9623a42a4a26af9d34ceff98b3e7112ff75c",
+      "coverage": 90,
+      "cv": 0.10835216658399272
+    },
+    {
+      "service_id": "c6d07188a5ef7011ebb8e9114f8760cd5218752fe0784c1e0af860e72b80823f",
+      "instance_id": "8aa65ddd9c54e443bfac2233e00ef796ec209f748887d77a12f4c198d2880171",
+      "coverage": 90,
+      "cv": 3.838446787910093
+    }
+  ],
+  "comparison_service": "0696938ae3212896c34626b3816d92ca5b0bed0cfda981adc7710d5dae189b6e",
+  "instance_trend_heuristic_counts": {
+    "quiet (median observed QPS is zero)": 188,
+    "relatively stable (CV<=0.25 heuristic)": 1083,
+    "increasing (OLS R\u00b2>=0.5 heuristic)": 947,
+    "decreasing (OLS R\u00b2>=0.5 heuristic)": 5,
+    "high variability/burst candidate (CV>1 heuristic)": 13,
+    "moderate variability / no clear trend": 37
+  },
+  "q3_plus_3iqr_outlier_flags_not_errors": 1577,
+  "instances_with_q3_plus_3iqr_flags": 477,
+  "adjacent_observed_changes_over_100pct": 743
+}

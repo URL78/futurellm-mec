@@ -33,7 +33,7 @@ class RoundRobinAgent(BaseAgent):
     def decide(self, state: Dict[str, Any]) -> int:
         """Cycle through servers 1..N ignoring all state."""
         self._counter += 1
-        return (self._counter % self.num_servers) + 1
+        return ((self._counter - 1) % self.num_servers) + 1
 
     def reset(self):
         self._counter = 0

@@ -65,7 +65,7 @@ def collect_dataset(num_episodes: int):
     for ep in range(num_episodes):
         state = env.reset()
         teacher.reset()
-        for _ in range(env.episode_length):
+        for _ in range(env.max_episode_steps):
             # Only record steps where an actual task is pending — those are
             # the states the network is ever asked to score at inference.
             if state.get("task"):

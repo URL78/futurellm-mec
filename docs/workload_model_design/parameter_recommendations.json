@@ -1,0 +1,131 @@
+{
+  "status": "design recommendation only; no simulator implementation or experiment run",
+  "source": {
+    "dataset": "Alibaba Cluster Trace v2021 MSRTQps",
+    "input_file": "data/alibaba_v2021/filtered/providerRPC_MCR_40_services_instance_preserving.csv",
+    "metric": "providerRPC_MCR",
+    "documented_unit": "calls_per_second",
+    "source_sampling_interval_seconds": 60,
+    "aggregation": "none; use one selected instance series per scenario",
+    "instance_rate_semantics": "cross-container disjointness/additivity remains undocumented",
+    "rpc_to_mec_task_equivalence": "not established; kappa is an explicit experimental mapping"
+  },
+  "selected_traces": [
+    {
+      "label": "stable",
+      "service_id": "c4decced54cb5130ac4e59053d1dcfe0d2d0772f0f1a73acf86fb25ce9d80994",
+      "instance_id": "fc50e6cbb118062a1b6270d739d5eb5727f3183aeea6c3bea8e770a5ec17d64a",
+      "median_calls_per_second": 143.3166666667,
+      "p95_calls_per_second": 151.3458333333,
+      "max_calls_per_second": 184.5333333333
+    },
+    {
+      "label": "variable",
+      "service_id": "09fd7ac98745762ca7e7af5e53495ca8c0f2030c96b8f9a56815d584e9877250",
+      "instance_id": "ff55e4e5e15f8431b58881ce661644e8bd33453c55512745949268b48a5d0ca8",
+      "median_calls_per_second": 32.575,
+      "p95_calls_per_second": 42.2258333333,
+      "max_calls_per_second": 44.0
+    },
+    {
+      "label": "transition",
+      "service_id": "a0862f9cef156c59b17e4d3ecfb3dba4dfcfbc4eb1113bac684fbe0c2e464716",
+      "instance_id": "4d83cef3a9e92170274c5f06bc0ca02e4f532b283fe05daeb8e98ea0f8989565",
+      "median_calls_per_second": 32.525,
+      "p95_calls_per_second": 48.0375,
+      "max_calls_per_second": 51.8833333333
+    }
+  ],
+  "simulator_capacity_reference": {
+    "mean_synthetic_task_cpu_demand_billion_cycles": 0.575,
+    "mobile_device_cpu_ghz": 1.2,
+    "mobile_ideal_tasks_per_second": 1.605,
+    "edge_cpu_ghz": [2.4, 1.8, 3.0, 2.1],
+    "edge_ideal_tasks_per_second": [4.174, 3.130, 5.217, 3.652],
+    "pooled_ideal_tasks_per_second": 17.779,
+    "status": "analytical CPU-only upper estimate; actual sustainable useful throughput is unmeasured",
+    "configured_capacity_tasks_per_second_sum": 39.0,
+    "configured_capacity_enforced": false,
+    "memory_capacity_model": null
+  },
+  "arrival_mapping": {
+    "formula": "lambda_sim(t) = kappa * observed_mcr_calls_per_second(t)",
+    "expected_count": "expected_arrivals = lambda_sim * interval_ms / 1000",
+    "kappa_unit": "simulated_task_events_per_observed_call; calibration assumption, not Alibaba data",
+    "recommended_first_process": "piecewise-constant intensity over each 60-second sample interval, with Poisson arrivals within each interval",
+    "within_minute_process_is_observed": false,
+    "initial_target_load_fractions_of_ideal_pooled_capacity_at_trace_median": [0.10, 0.40, 0.70, 0.85],
+    "kappa_by_trace_and_target": {
+      "stable": {
+        "0.10": 0.012406,
+        "0.40": 0.049622,
+        "0.70": 0.086839,
+        "0.85": 0.105447
+      },
+      "variable": {
+        "0.10": 0.054579,
+        "0.40": 0.218318,
+        "0.70": 0.382056,
+        "0.85": 0.463926
+      },
+      "transition": {
+        "0.10": 0.054663,
+        "0.40": 0.218654,
+        "0.70": 0.382644,
+        "0.85": 0.464639
+      }
+    },
+    "warning": "median-target load does not cap time-varying peaks; at 0.85 target P95/max offered load exceeds the ideal pooled capacity for variable and transition traces"
+  },
+  "task_attribute_configuration_current_simulator": {
+    "base_cpu_demand_billion_cycles": 0.5,
+    "cpu_jitter_uniform": [0.8, 1.2],
+    "task_class_probabilities": {
+      "background_sync": 0.4,
+      "video_processing": 0.3,
+      "ar_rendering": 0.2,
+      "safety_critical": 0.1
+    },
+    "attributes_synthetic_not_observed": [
+      "cpu_demand_cycles",
+      "input_size_kb",
+      "deadline_ms",
+      "priority",
+      "task_type"
+    ],
+    "output_size": "not represented in current Task model",
+    "do_not_derive_deadline_or_task_cost_from_RT": true
+  },
+  "replay_and_fairness": {
+    "one_immutable_schedule_per_trace_load_seed_configuration": true,
+    "independent_replay_cursor_per_algorithm": true,
+    "separate_rng_streams": ["arrival_sampling", "task_attributes", "simulation_environment", "agent_policy"],
+    "trace_gap_policy": "fail on missing selected-series buckets; never zero-fill or interpolate",
+    "trace_end_policy": "stop arrivals at trace end; drain or explicitly report residual tasks",
+    "episode_horizon_seconds": 5400,
+    "simulation_interval_ms": 10,
+    "full_trace_steps": 540000,
+    "current_runner_episode_steps": 200,
+    "current_runner_episode_seconds": 2,
+    "current_runner_replays_full_trace": false,
+    "future_trace_values_in_agent_state": false
+  },
+  "experiment_matrix": {
+    "traces": ["stable", "variable", "transition"],
+    "target_load_fractions": [0.10, 0.40, 0.70, 0.85],
+    "paired_random_seeds_for_final_results": 10,
+    "algorithms": ["Round Robin", "Greedy", "LAYA", "DRL"],
+    "same_schedule_replayed_across_algorithms": true,
+    "full_window_primary_evaluation": true,
+    "contiguous_30_minute_windows_for_diagnostics": [[0, 30], [30, 60], [60, 90]],
+    "window_segments_are_independent_replicates": false
+  },
+  "prerequisites_before_claiming_capacity_or_outcomes": [
+    "Add per-task completion, response-time and deadline accounting for local and edge tasks",
+    "Count queue-full rejection, deadline expiration, in-service misses, and trace-end residuals distinctly",
+    "Measure CPU busy-time utilization instead of queue occupancy proxy",
+    "Add edge and communication energy models before comparing energy per task",
+    "Use per-resource RNG streams or common pre-generated environment noise for paired algorithm runs",
+    "Implement full trace windows and explicit drain behavior; current baseline episodes replay only the first 2 seconds"
+  ]
+}

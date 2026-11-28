@@ -59,7 +59,14 @@ class MobileDevice:
         self.tasks_offloaded: int = 0
         self.total_energy_mah: float = 0.0
         self.current_time_ms: float = 0.0
+        self.last_expired_tasks: List[Task] = []
+        # Passive CPU busy-time counters for utilization measurement.
+        self.busy_time_last_step_ms: float = 0.0
+        self.total_busy_time_ms: float = 0.0
+        self.queue_area_last_step_task_ms: float = 0.0
+        self.total_queue_area_task_ms: float = 0.0
 
+        self._seed = seed
         self._rng = random.Random(seed)
 
     # ──────────────────────────────────────────────────────────────
@@ -101,6 +108,9 @@ class MobileDevice:
         """
         self.current_time_ms += dt_ms
         completed = []
+        self.last_expired_tasks = []
+        self.busy_time_last_step_ms = 0.0
+        self.queue_area_last_step_task_ms = 0.0
         time_left = dt_ms
 
         while time_left > 0:
@@ -115,6 +125,8 @@ class MobileDevice:
                 )
 
             if self.local_processing_remaining_ms <= time_left:
+                elapsed = self.local_processing_remaining_ms
+                self.queue_area_last_step_task_ms += len(self.local_queue) * elapsed
                 time_left -= self.local_processing_remaining_ms
                 self.current_local_task.finish_time = self.current_time_ms - time_left
                 energy = self._compute_energy(self.current_local_task)
@@ -124,8 +136,18 @@ class MobileDevice:
                 self.current_local_task = None
                 self.local_processing_remaining_ms = 0.0
             else:
+                self.queue_area_last_step_task_ms += len(self.local_queue) * time_left
                 self.local_processing_remaining_ms -= time_left
                 time_left = 0
+
+        expired = [task for task in self.local_queue
+                   if self.current_time_ms - task.arrival_time > task.deadline_ms]
+        for task in expired:
+            self.local_queue.remove(task)
+        self.last_expired_tasks = expired
+        self.busy_time_last_step_ms = min(dt_ms, max(0.0, dt_ms - time_left))
+        self.total_busy_time_ms += self.busy_time_last_step_ms
+        self.total_queue_area_task_ms += self.queue_area_last_step_task_ms
 
         return completed
 
@@ -139,6 +161,12 @@ class MobileDevice:
         self.total_energy_mah = 0.0
         self.current_time_ms = 0.0
         self.battery_level = 1.0
+        self.last_expired_tasks = []
+        self.busy_time_last_step_ms = 0.0
+        self.total_busy_time_ms = 0.0
+        self.queue_area_last_step_task_ms = 0.0
+        self.total_queue_area_task_ms = 0.0
+        self._rng = random.Random(self._seed)
         self.task_generator.reset()
 
     # ──────────────────────────────────────────────────────────────
@@ -187,7 +215,10 @@ class MobileDevice:
         """
         base_time_ms = (task.cpu_demand_cycles / self.cpu_speed_ghz) * 1000.0
         overhead = 1.3  # 30% overhead vs. edge server (no specialised hardware)
-        noise = self._rng.gauss(0, base_time_ms * 0.08)
+        # Stable per-task environment noise: a policy's number of local jobs
+        # cannot shift the random values assigned to later tasks.
+        task_rng = random.Random(f"{self._seed}:local:task:{task.task_id}")
+        noise = task_rng.gauss(0, base_time_ms * 0.08)
         return max(0.1, base_time_ms * overhead + noise)
 
     def _compute_energy(self, task: Task) -> float:

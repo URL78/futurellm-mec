@@ -7,6 +7,7 @@
 #     pip install torch==2.12.1 --index-url https://download.pytorch.org/whl/cpu
 
 numpy==2.4.4
+pandas==3.0.2
 torch==2.12.1
 groq==0.37.1
 python-dotenv==1.2.1

@@ -29,7 +29,8 @@ class RandomAgent(BaseAgent):
 
     def __init__(self, num_servers: int, seed: int = 42):
         super().__init__(num_servers, name="RandomAgent")
-        self._rng = random.Random(seed)
+        self.seed = int(seed)
+        self._rng = random.Random(self.seed)
 
     def decide(self, state: Dict[str, Any]) -> int:
         """Ignore state entirely. Pick any action at random."""

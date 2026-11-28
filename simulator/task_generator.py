@@ -98,6 +98,7 @@ class TaskGenerator:
         assert abs(total - 1.0) < 1e-6, f"Type distribution must sum to 1.0, got {total}"
 
         self._task_counter = 0
+        self._seed = seed
         self._rng = random.Random(seed)
         self._burst_active = False
         self._burst_remaining_ms = 0.0
@@ -157,6 +158,7 @@ class TaskGenerator:
         self._task_counter = 0
         self._burst_active = False
         self._burst_remaining_ms = 0.0
+        self._rng = random.Random(self._seed)
 
     # ──────────────────────────────────────────────────────────────
     # Arrival pattern implementations

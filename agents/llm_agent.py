@@ -87,6 +87,8 @@ class LLMAgent(BaseAgent):
         self.api_errors:          int = 0
         self.total_calls:         int = 0
         self.cache_hits:          int = 0
+        self.last_call_latency_ms: Optional[float] = None
+        self.last_call_kind: Optional[str] = None
 
         # Persistent decision cache: sha1(prompt) -> {action, reason, latency_ms, parse_method}
         # Turns a flaky, rate-limited API into a one-time collection step:
@@ -173,6 +175,8 @@ class LLMAgent(BaseAgent):
         Handles timeouts, API errors, and rate limits gracefully.
         """
         self.total_calls += 1
+        self.last_call_latency_ms = None
+        self.last_call_kind = None
 
         # ── Cache hit: replay the stored decision AND its measured latency ──
         # This makes reruns deterministic and free, and reproduces the
@@ -182,6 +186,8 @@ class LLMAgent(BaseAgent):
             self.cache_hits += 1
             entry = self._cache[key]
             latency = float(entry.get("latency_ms", 0.0))
+            self.last_call_latency_ms = latency
+            self.last_call_kind = "cache"
             self.inference_times_ms.append(latency)
             if latency > task_deadline_ms - self.deadline_buffer:
                 self.latency_violations += 1
@@ -230,6 +236,8 @@ class LLMAgent(BaseAgent):
             self.api_errors += 1
             self._last_real_call_ts = time.monotonic()
             elapsed = (time.perf_counter() - start) * 1000
+            self.last_call_latency_ms = elapsed
+            self.last_call_kind = "api_error"
             return DecodeResult(
                 action=self._greedy_fallback(),
                 reason=f"API error: {str(e)[:80]}",
@@ -240,6 +248,8 @@ class LLMAgent(BaseAgent):
             )
 
         elapsed_ms = (time.perf_counter() - start) * 1000
+        self.last_call_latency_ms = elapsed_ms
+        self.last_call_kind = "api"
         self._last_real_call_ts = time.monotonic()
         self.inference_times_ms.append(elapsed_ms)
 
