@@ -106,6 +106,33 @@ def test_manifest_loader_selects_exactly_33_original_configurations(tmp_path):
     assert len({(c["trace_label"], c["target_load"], c["seed"]) for c in configurations}) == 33
 
 
+def test_windows_manifest_artifact_path_maps_onto_current_phase4_root(tmp_path):
+    phase4_root = tmp_path / "current-checkout" / "experiments" / "results" / "phase4"
+    suffix = Path("phase4-stage-b") / "GreedyAgent" / "variable" / "episode_001"
+    expected = phase4_root / suffix
+    expected.mkdir(parents=True)
+    historical = (r"E:\futurellm-mec\experiments\results\phase4"
+                  r"\phase4-stage-b\GreedyAgent\variable\episode_001")
+    assert runner.resolve_historical_artifact_directory(historical, phase4_root) == expected.resolve()
+
+
+def test_existing_native_manifest_artifact_path_is_preserved(tmp_path):
+    existing = tmp_path / "native" / "run"
+    existing.mkdir(parents=True)
+    assert runner.resolve_historical_artifact_directory(existing, tmp_path / "other-root") == existing.resolve()
+
+
+def test_missing_artifact_error_contains_original_and_attempted_linux_paths(tmp_path):
+    phase4_root = tmp_path / "mapped" / "phase4"
+    historical = (r"E:\futurellm-mec\experiments\results\phase4"
+                  r"\missing-stage\RandomAgent\stable\episode_001")
+    with pytest.raises(FileNotFoundError) as exc_info:
+        runner.resolve_historical_artifact_directory(historical, phase4_root)
+    message = str(exc_info.value)
+    assert historical in message
+    assert str((phase4_root / "missing-stage" / "RandomAgent" / "stable" / "episode_001").resolve()) in message
+
+
 def test_global_gate_finishes_all_33_checks_before_episode_execution(monkeypatch, tmp_path):
     order = []
     configs = [dict(zip(runner.CONFIG_KEY_FIELDS, key))

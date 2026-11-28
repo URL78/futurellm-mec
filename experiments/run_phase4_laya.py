@@ -67,6 +67,41 @@ def discover_baseline_manifests(phase4_root: str | Path = PHASE4_ROOT) -> list[P
     return paths
 
 
+def resolve_historical_artifact_directory(
+    manifest_path: str | Path,
+    phase4_root: str | Path = PHASE4_ROOT,
+) -> Path:
+    """Resolve a recorded Phase 4 artifact path on this machine.
+
+    Existing native paths retain their original behavior. Historical Windows
+    paths are portable only for the known project Phase 4 root; their suffix is
+    mapped onto the current checkout's ``PHASE4_ROOT``.
+    """
+    original = str(manifest_path)
+    native_path = Path(original)
+    if native_path.exists():
+        resolved = native_path.resolve()
+        if resolved.is_dir():
+            return resolved
+
+    normalized = original.replace("\\", "/")
+    prefix = "E:/futurellm-mec/experiments/results/phase4/"
+    if normalized.casefold().startswith(prefix.casefold()):
+        relative_suffix = normalized[len(prefix):]
+        attempted = Path(phase4_root) / Path(relative_suffix)
+    else:
+        attempted = Path(normalized)
+        if not attempted.is_absolute():
+            attempted = Path(phase4_root) / attempted
+    attempted = attempted.resolve()
+    if attempted.is_dir():
+        return attempted
+    raise FileNotFoundError(
+        "Could not resolve historical artifact directory. "
+        f"Original manifest path: {original}; attempted current path: {attempted}"
+    )
+
+
 def load_phase4_configurations(manifest_paths: list[str | Path]) -> list[dict]:
     """Load, validate and group the original 33 configurations from A-E."""
     if len(manifest_paths) != 5:
@@ -98,7 +133,7 @@ def load_phase4_configurations(manifest_paths: list[str | Path]) -> list[dict]:
                 continue
             loaded_records = []
             for record in policy_records:
-                artifact_dir = Path(record["artifact_directory"])
+                artifact_dir = resolve_historical_artifact_directory(record["artifact_directory"])
                 metadata_path = artifact_dir / "run_metadata.json"
                 if not metadata_path.is_file():
                     errors.append(f"{key}/{record.get('algorithm')}: missing {metadata_path}")
