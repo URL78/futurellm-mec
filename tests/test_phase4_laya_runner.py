@@ -1,13 +1,14 @@
 import csv
 import json
+from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from evaluation.phase3_metrics import schedule_fingerprint
 from experiments import run_phase4_laya as runner
+from simulator.trace_player import ScheduledTask, WorkloadSchedule
 
 
 def _write_json(path, value):
@@ -24,21 +25,30 @@ def _fixture_config(tmp_path):
         "trace_end_policy": "stop_at_last_bucket_end", "workload_seed": 4201,
         "task_attribute_seed": 4202, "simulation_seed": 42,
         "simulation_interval_ms": 10.0,
+        "input_path": r"E:\futurellm-mec\data\alibaba_v2021\filtered\providerRPC_MCR_40_services_instance_preserving.csv",
     }
-    schedule = SimpleNamespace(
-        events=(), metadata_json=json.dumps(trace, sort_keys=True),
-        start_ms=0, end_ms=5_400_000, interval_ms=10.0,
+    events = (
+        ScheduledTask(1, 10.0, 0.5, 100.0, "background_sync", 1, 5.0,
+                      "svc", ("inst",), 0, 1.2, 100.0, (("inst", 100.0),)),
+        ScheduledTask(2, 20.0, 0.7, 120.0, "video_processing", 2, 15.0,
+                      "svc", ("inst",), 0, 1.2, 100.0, (("inst", 100.0),)),
     )
+    schedule = WorkloadSchedule(events=events, observations=(), start_ms=0,
+                                end_ms=5_400_000, interval_ms=10.0,
+                                metadata_json=json.dumps(trace, sort_keys=True))
     fingerprint = schedule_fingerprint(schedule)
     records = []
     for policy in runner.BASELINE_POLICIES:
         artifact = tmp_path / policy
         artifact.mkdir()
         with (artifact / "task_metrics.csv").open("w", newline="", encoding="utf-8") as f:
-            csv.writer(f).writerow(["task_id"])
+            writer = csv.writer(f)
+            writer.writerow(["task_id"])
+            writer.writerow([1])
+            writer.writerow([2])
         metadata = {
-            "trace": trace, "environment_seed": 42, "scheduled_tasks": 0,
-            "actual_arrived_tasks": 0,
+            "trace": trace, "environment_seed": 42, "scheduled_tasks": 2,
+            "actual_arrived_tasks": 2,
             "simulation_time_step_ms": 10.0, "arrival_horizon_ms": 5_400_000,
             "drain_timeout_ms": 60_000.0, "schedule_sha256": fingerprint,
         }
@@ -62,6 +72,60 @@ def test_preflight_uses_historical_none_end_offset_and_checks_all_baseline_recor
     assert result["status"] == "PASS"
     assert builder.call_args.kwargs["trace_end_offset_ms"] is None
     assert len([c for c in result["checks"] if c["check"].endswith("manifest_run_metadata_hash")]) == 3
+
+
+def test_linux_path_canonical_fingerprint_matches_historical_hash_without_mutation(tmp_path):
+    config, historical_schedule = _fixture_config(tmp_path)
+    original_metadata = historical_schedule.metadata_json
+    historical_path = config["baseline_records"][0]["metadata"]["trace"]["input_path"]
+    linux_metadata = json.loads(original_metadata)
+    linux_metadata["input_path"] = "/teamspace/studios/this_studio/futurellm-mec/data/alibaba.csv"
+    linux_schedule = replace(historical_schedule,
+                             metadata_json=json.dumps(linux_metadata, sort_keys=True))
+    raw_fingerprint = schedule_fingerprint(linux_schedule)
+    canonical = runner.canonical_comparison_fingerprint(linux_schedule, historical_path)
+    historical = config["baseline_records"][0]["manifest_record"]["schedule_sha256"]
+    assert raw_fingerprint != historical
+    assert canonical == historical
+    assert linux_schedule.metadata_json != original_metadata
+    assert historical_schedule.metadata_json == original_metadata
+
+
+def test_non_path_metadata_change_fails_strict_preflight(tmp_path):
+    config, schedule = _fixture_config(tmp_path)
+    changed = json.loads(schedule.metadata_json)
+    changed["kappa"] = 0.012407
+    changed_schedule = replace(schedule, metadata_json=json.dumps(changed, sort_keys=True))
+    result = runner.preflight_one(config, lambda **_: changed_schedule)
+    metadata_check = next(c for c in result["checks"]
+                          if c["check"] == "trace_metadata_equal_except_input_path")
+    assert result["status"] == "FAIL"
+    assert "kappa" in metadata_check["differing_fields"]
+
+
+@pytest.mark.parametrize("mutation", ["event_field", "event_order"])
+def test_event_field_or_order_change_fails_canonical_fingerprint(tmp_path, mutation):
+    config, schedule = _fixture_config(tmp_path)
+    events = list(schedule.events)
+    if mutation == "event_field":
+        events[0] = replace(events[0], size_kb=events[0].size_kb + 1.0)
+    else:
+        events.reverse()
+    changed_schedule = replace(schedule, events=tuple(events))
+    result = runner.preflight_one(config, lambda **_: changed_schedule)
+    canonical_checks = [c for c in result["checks"] if c["check"].startswith("canonical_hash_matches_")]
+    assert result["status"] == "FAIL"
+    assert len(canonical_checks) == 3
+    assert all(not c["pass"] for c in canonical_checks)
+
+
+def test_all_three_baseline_hashes_must_agree(tmp_path):
+    config, schedule = _fixture_config(tmp_path)
+    config["baseline_records"][2]["manifest_record"]["schedule_sha256"] = "different-hash"
+    result = runner.preflight_one(config, lambda **_: schedule)
+    check = next(c for c in result["checks"] if c["check"] == "baseline_schedule_hashes_agree")
+    assert result["status"] == "FAIL"
+    assert not check["pass"]
 
 
 def test_manifest_loader_selects_exactly_33_original_configurations(tmp_path):

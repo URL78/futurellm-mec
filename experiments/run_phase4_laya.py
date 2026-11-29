@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import copy
 import importlib.metadata
 import json
 import os
 import sys
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -197,6 +199,55 @@ def _expected_seeds(config: dict) -> dict:
     }
 
 
+def metadata_difference_paths(expected: dict, actual: dict, ignored_fields: set[str] | None = None) -> list[str]:
+    """Return JSON paths whose values or JSON types differ."""
+    ignored_fields = ignored_fields or set()
+    differences: list[str] = []
+
+    def walk(left, right, path):
+        if type(left) is not type(right):
+            differences.append(path or "<root>")
+            return
+        if isinstance(left, dict):
+            keys = (set(left) | set(right)) - (ignored_fields if not path else set())
+            for key in sorted(keys):
+                child = f"{path}.{key}" if path else str(key)
+                if key not in left or key not in right:
+                    differences.append(child)
+                else:
+                    walk(left[key], right[key], child)
+        elif isinstance(left, list):
+            if len(left) != len(right):
+                differences.append(path)
+            for index, (a, b) in enumerate(zip(left, right)):
+                walk(a, b, f"{path}[{index}]")
+        elif left != right:
+            differences.append(path)
+
+    walk(expected, actual, "")
+    return differences
+
+
+def canonical_comparison_fingerprint(schedule, historical_input_path: str) -> str:
+    """Fingerprint a copy using the historical input path, without mutation.
+
+    The official fingerprint algorithm is unchanged. Canonicalization replaces
+    only the host-specific absolute dataset path; callers must first validate
+    that every other metadata field matches the historical metadata.
+    """
+    if not isinstance(historical_input_path, str) or not historical_input_path:
+        raise ValueError("Historical input_path must be a non-empty string")
+    metadata = json.loads(schedule.metadata_json)
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("input_path"), str):
+        raise ValueError("Regenerated schedule metadata must contain a string input_path")
+    metadata_copy = copy.deepcopy(metadata)
+    metadata_copy["input_path"] = historical_input_path
+    canonical_schedule = replace(
+        schedule, metadata_json=json.dumps(metadata_copy, sort_keys=True)
+    )
+    return schedule_fingerprint(canonical_schedule)
+
+
 def preflight_one(config: dict, schedule_builder: Callable = build_workload_schedule) -> dict:
     """Regenerate without executing an environment and compare every policy record."""
     key = tuple(config[name] for name in CONFIG_KEY_FIELDS)
@@ -227,9 +278,12 @@ def preflight_one(config: dict, schedule_builder: Callable = build_workload_sche
             checks.append({"check": f"{policy}:manifest.{field}",
                            "pass": record.get(field) == expected,
                            "expected": expected, "actual": record.get(field)})
-        checks.append({"check": f"{policy}:trace_metadata_equal",
-                       "pass": metadata.get("trace") == reference_trace,
-                       "expected": reference_trace, "actual": metadata.get("trace")})
+        baseline_trace = metadata.get("trace", {})
+        trace_differences = metadata_difference_paths(reference_trace, baseline_trace)
+        checks.append({"check": f"{policy}:baseline_trace_metadata_compatible",
+                       "pass": not trace_differences,
+                       "expected": reference_trace, "actual": baseline_trace,
+                       "differing_fields": trace_differences})
         for field, expected in (("environment_seed", seeds["environment_seed"]),
                                 ("scheduled_tasks", reference.get("scheduled_tasks")),
                                 ("simulation_time_step_ms", reference.get("simulation_time_step_ms")),
@@ -254,6 +308,12 @@ def preflight_one(config: dict, schedule_builder: Callable = build_workload_sche
                        "expected": expected_rows,
                        "actual": metadata.get("actual_arrived_tasks")})
 
+    historical_input_paths = [row["metadata"].get("trace", {}).get("input_path") for row in records]
+    checks.append({"check": "baseline_input_paths_agree",
+                   "pass": all(isinstance(value, str) and value for value in historical_input_paths)
+                   and len(set(historical_input_paths)) == 1,
+                   "expected": "one shared historical input_path across baseline policies",
+                   "actual": historical_input_paths})
     checks.append({"check": "baseline_schedule_hashes_agree",
                    "pass": len(expected_hashes) == 1 and None not in expected_hashes,
                    "expected": "one identical non-null hash across three policies",
@@ -271,19 +331,59 @@ def preflight_one(config: dict, schedule_builder: Callable = build_workload_sche
         drain_timeout_ms=reference.get("drain_timeout_ms", DRAIN_TIMEOUT_MS),
         persist_metadata=False,
     )
-    actual_hash = schedule_fingerprint(schedule) if schedule is not None else None
+    raw_hash = schedule_fingerprint(schedule) if schedule is not None else None
     expected_hash = next(iter(expected_hashes)) if len(expected_hashes) == 1 else None
-    checks.append({"check": "regenerated_schedule_sha256", "pass": actual_hash == expected_hash,
-                   "expected": expected_hash, "actual": actual_hash})
+    historical_input_path = historical_input_paths[0] if historical_input_paths else None
+    canonical_hash = (canonical_comparison_fingerprint(schedule, historical_input_path)
+                      if schedule is not None and isinstance(historical_input_path, str) else None)
+    checks.append({"check": "raw_regenerated_schedule_sha256",
+                   "pass": raw_hash is not None,
+                   "expected": "reported diagnostically; comparison uses canonical fingerprint",
+                   "actual": raw_hash})
     for row in records:
         policy = row["manifest_record"].get("algorithm")
         historical = row["manifest_record"].get("schedule_sha256")
-        checks.append({"check": f"regenerated_hash_matches_{policy}",
-                       "pass": actual_hash == historical,
-                       "expected": historical, "actual": actual_hash})
+        checks.append({"check": f"canonical_hash_matches_{policy}",
+                       "pass": canonical_hash == historical,
+                       "expected": historical, "actual": canonical_hash})
     actual_trace = json.loads(schedule.metadata_json) if schedule is not None else None
-    checks.append({"check": "regenerated_trace_metadata", "pass": actual_trace == reference_trace,
-                   "expected": reference_trace, "actual": actual_trace})
+    trace_differences = metadata_difference_paths(reference_trace, actual_trace or {}, {"input_path"})
+    baseline_metadata_compatible = not any(
+        not check["pass"] for check in checks
+        if check["check"].endswith("baseline_trace_metadata_compatible")
+    )
+    baseline_paths_agree = all(isinstance(value, str) and value for value in historical_input_paths) \
+        and len(set(historical_input_paths)) == 1
+    input_path_changed = bool(actual_trace and historical_input_path != actual_trace.get("input_path"))
+    regenerated_path_valid = bool(actual_trace) and isinstance(actual_trace.get("input_path"), str) \
+        and bool(actual_trace.get("input_path"))
+    canonical_matches_all = all(
+        canonical_hash == row["manifest_record"].get("schedule_sha256") for row in records
+    )
+    checks.append({"check": "trace_metadata_equal_except_input_path",
+                   "pass": not trace_differences,
+                   "expected": reference_trace, "actual": actual_trace,
+                   "differing_fields": trace_differences,
+                   "normalized_field": "input_path"})
+    checks.append({"check": "historical_input_path_available",
+                   "pass": isinstance(historical_input_path, str) and bool(historical_input_path),
+                   "expected": "non-empty historical trace.input_path",
+                   "actual": historical_input_path})
+    checks.append({"check": "regenerated_input_path_available",
+                   "pass": bool(actual_trace) and isinstance(actual_trace.get("input_path"), str)
+                   and bool(actual_trace.get("input_path")),
+                   "expected": "non-empty regenerated trace.input_path",
+                   "actual": actual_trace.get("input_path") if actual_trace else None})
+    checks.append({"check": "raw_hash_difference_explained_by_input_path",
+                   "pass": raw_hash == expected_hash or (
+                       not trace_differences and baseline_metadata_compatible
+                       and baseline_paths_agree and input_path_changed and canonical_matches_all
+                   ),
+                   "expected": "raw hash matches, or only input_path differs and canonical hash matches all baselines",
+                   "actual": {"raw_hash": raw_hash, "historical_hash": expected_hash,
+                              "input_path_changed": input_path_changed,
+                              "non_path_metadata_differences": trace_differences,
+                              "canonical_matches_all_baselines": canonical_matches_all}})
     expected_count = reference.get("scheduled_tasks")
     actual_count = len(schedule.events) if schedule is not None else None
     checks.append({"check": "regenerated_task_count", "pass": actual_count == expected_count,
@@ -313,7 +413,15 @@ def preflight_one(config: dict, schedule_builder: Callable = build_workload_sche
     failures = [item for item in checks if not item["pass"]]
     return {"configuration": {k: config[k] for k in CONFIG_KEY_FIELDS},
             "status": "PASS" if not failures else "FAIL", "checks": checks,
-            "failure_count": len(failures), "regenerated_schedule_sha256": actual_hash,
+            "failure_count": len(failures),
+            "raw_regenerated_fingerprint": raw_hash,
+            "canonical_comparison_fingerprint": canonical_hash,
+            "historical_baseline_fingerprint": expected_hash,
+            "input_path_changed": input_path_changed,
+            "normalized_fields": ["input_path"],
+            "only_input_path_normalized": not trace_differences and baseline_metadata_compatible
+            and baseline_paths_agree and regenerated_path_valid,
+            "regenerated_schedule_sha256": canonical_hash,
             "scheduled_tasks": actual_count, "seed_bundle": seeds,
             "trace_metadata": actual_trace}
 
@@ -403,11 +511,21 @@ def _write_preflight_report(path: Path, result: dict) -> None:
     lines = ["# Phase 4 LAYA schedule preflight", "",
              f"Status: **{result.get('status')}**",
              f"Configurations: {result.get('configuration_count', 0)}; "
-             f"PASS: {result.get('pass_count', 0)}; FAIL: {result.get('fail_count', 0)}", ""]
+             f"PASS: {result.get('pass_count', 0)}; FAIL: {result.get('fail_count', 0)}", "",
+             "The canonical comparison fingerprint substitutes only the historical baseline `input_path` "
+             "for hashing. The runtime schedule metadata and emitted artifacts retain the current input path. "
+             "All other trace metadata and the complete ordered event sequence remain fingerprinted and validated.", ""]
     for item in result.get("results", []):
         config = item.get("configuration", {})
         lines.append(f"## {item.get('status')}: {config.get('trace_label')} / "
                      f"{config.get('target_load')} / seed {config.get('seed')}")
+        lines.extend([
+            f"- Raw regenerated fingerprint: `{item.get('raw_regenerated_fingerprint')}`",
+            f"- Canonical comparison fingerprint: `{item.get('canonical_comparison_fingerprint')}`",
+            f"- Historical baseline fingerprint: `{item.get('historical_baseline_fingerprint')}`",
+            f"- Input path changed: `{item.get('input_path_changed')}`; only normalized field: `input_path` "
+            f"(metadata compatibility: `{item.get('only_input_path_normalized')}`)",
+        ])
         for check in item.get("checks", []):
             if not check.get("pass"):
                 lines.append(f"- FAIL `{check.get('check')}`: expected `{check.get('expected')}`, "
@@ -426,7 +544,7 @@ def _episode_directory(run_dir: Path, config: dict) -> Path:
             / f"load_{config['target_load']:.2f}" / f"seed_{config['seed']}" / "episode_001")
 
 
-def _validate_episode(config: dict, schedule_hash: str, schedule_count: int,
+def _validate_episode(config: dict, canonical_hash: str, raw_hash: str, schedule_count: int,
                       output_dir: Path, agent: LAYAAgent) -> dict:
     checks = []
     for filename in REQUIRED_EPISODE_FILES:
@@ -442,8 +560,8 @@ def _validate_episode(config: dict, schedule_hash: str, schedule_count: int,
     decision_rows = _csv_record_count(output_dir / "laya_decisions.csv")
     timeseries_rows = _csv_record_count(output_dir / "timeseries_metrics.csv")
     checks.extend([
-        {"check": "schedule_hash", "pass": metadata.get("schedule_sha256") == schedule_hash,
-         "expected": schedule_hash, "actual": metadata.get("schedule_sha256")},
+        {"check": "raw_schedule_hash", "pass": metadata.get("schedule_sha256") == raw_hash,
+         "expected": raw_hash, "actual": metadata.get("schedule_sha256")},
         {"check": "scheduled_count", "pass": counts.get("scheduled_tasks") == schedule_count,
          "expected": schedule_count, "actual": counts.get("scheduled_tasks")},
         {"check": "arrived_and_task_rows", "pass": counts.get("arrived_tasks") == task_rows == schedule_count,
@@ -473,11 +591,18 @@ def _validate_episode(config: dict, schedule_hash: str, schedule_count: int,
          "actual": {"trace_label": metadata.get("trace", {}).get("trace_label"),
                     "target_load": metadata.get("load_target"), "seed": metadata.get("environment_seed")}},
     ])
+    # Keep the runtime's real input_path untouched. Store both fingerprints;
+    # schedule_sha256 is the canonical historical key used for paired joins.
+    metadata["schedule_sha256_raw"] = raw_hash
+    metadata["schedule_sha256_canonical"] = canonical_hash
+    metadata["schedule_sha256"] = canonical_hash
     metadata["laya_provenance"] = laya_provenance(agent)
     _write_json(output_dir / "run_metadata.json", metadata)
     return {"status": "PASS" if all(item["pass"] for item in checks) else "FAIL",
             "configuration": {k: config[k] for k in CONFIG_KEY_FIELDS},
             "artifact_directory": str(output_dir), "checks": checks,
+            "raw_regenerated_fingerprint": raw_hash,
+            "canonical_comparison_fingerprint": canonical_hash,
             "valid_laya_decisions": laya_summary.get("valid_decisions"),
             "invalid_responses": laya_summary.get("invalid_responses"),
             "fallback_decisions": laya_summary.get("fallback_decisions"),
@@ -514,18 +639,29 @@ def execute_matrix(configurations: list[dict], run_dir: Path, preflight: dict,
             drain_timeout_ms=reference.get("drain_timeout_ms", DRAIN_TIMEOUT_MS),
             persist_metadata=False,
         )
-        expected_hash = preflight["results"][index - 1]["regenerated_schedule_sha256"]
-        actual_hash = schedule_fingerprint(schedule)
-        if actual_hash != expected_hash:
-            raise PreflightError(f"Schedule changed after global preflight for {config}: {actual_hash} != {expected_hash}")
+        expected_result = preflight["results"][index - 1]
+        historical_path = config["baseline_records"][0]["metadata"]["trace"]["input_path"]
+        raw_hash = schedule_fingerprint(schedule)
+        canonical_hash = canonical_comparison_fingerprint(schedule, historical_path)
+        if (raw_hash != expected_result["raw_regenerated_fingerprint"]
+                or canonical_hash != expected_result["canonical_comparison_fingerprint"]):
+            raise PreflightError(
+                f"Schedule changed after global preflight for {config}: "
+                f"raw={raw_hash}, canonical={canonical_hash}"
+            )
         env = environment_builder(seed=seeds["environment_seed"], workload_schedule=schedule,
                                   drain_timeout_ms=reference.get("drain_timeout_ms", DRAIN_TIMEOUT_MS))
         episode_runner(agent, env, 1, phase3_output_root=str(run_dir / "episodes"),
                        phase3_experiment_id="laya", phase3_load_target=config["target_load"])
         output_dir = _episode_directory(run_dir, config)
-        validation = _validate_episode(config, actual_hash, len(schedule.events), output_dir, agent)
+        validation = _validate_episode(
+            config, canonical_hash, raw_hash, len(schedule.events), output_dir, agent
+        )
         record = {**{k: config[k] for k in CONFIG_KEY_FIELDS}, **seeds,
-                  "schedule_sha256": actual_hash, "artifact_directory": str(output_dir),
+                  "schedule_sha256": canonical_hash,
+                  "schedule_sha256_raw": raw_hash,
+                  "schedule_sha256_canonical": canonical_hash,
+                  "artifact_directory": str(output_dir),
                   "validation_status": validation["status"], "validation": validation}
         records.append(record)
         manifest = _read_json(run_dir / "matrix_manifest.json")
