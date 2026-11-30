@@ -17,6 +17,9 @@ from experiments.analyze_phase4_laya import (
     _counter_task_csv,
     _report,
     _validate_summary_task_rows,
+    RECOVERY_CSV_ROWS,
+    RECOVERY_PLOTS,
+    recover_report,
 )
 
 
@@ -264,4 +267,96 @@ def test_report_reads_paired_index_counts_from_validation_checks(tmp_path):
     _report(tmp_path, [], [], [], [], [], [], validation, provenance, [])
     report = (tmp_path / "analysis_report.md").read_text(encoding="utf-8")
     assert "Paired index: 132 rows, 33 schedules, four policies per schedule." in report
+
+
+def _make_recovery_fixture(out_dir):
+    def write_rows(filename, rows):
+        fields = list(rows[0])
+        with (out_dir / filename).open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+
+    for filename, count in RECOVERY_CSV_ROWS.items():
+        if filename == "stratified_summary.csv":
+            row = {"trace": "stable", "target_load_pct": 10, "policy": "LAYAAgent",
+                   "n_episodes": 3, "completion_ratio_mean": .8,
+                   "deadline_miss_ratio_mean": .2, "throughput_per_minute_mean": 50,
+                   "p95_completed_response_ms_mean": 100}
+        elif filename == "paired_summary.csv":
+            row = {"trace": "stable", "target_load_pct": 10,
+                   "comparison": "LAYAAgent - GreedyAgent", "n_paired_schedules": 3,
+                   "delta_completion_ratio_mean": .1, "delta_deadline_miss_ratio_mean": -.1,
+                   "delta_throughput_per_minute_mean": 2,
+                   "delta_p95_completed_response_ms_mean": -5}
+        elif filename == "destination_analysis.csv":
+            row = {"policy": "LAYAAgent", "destination": "edge_3",
+                   "laya_selected_count": 1, "accepted_assignment_count": 1,
+                   "rejected_attempt_count": 0}
+        elif filename == "decision_overhead.csv":
+            row = {"policy": "LAYAAgent", "decision_wall_mean_ms": 10,
+                   "inference_mean_ms": 9, "model_load_latency_ms": 100}
+        else:
+            row = {"run_id": "fixture"}
+        write_rows(filename, [row.copy() for _ in range(count)])
+
+    for plot in RECOVERY_PLOTS:
+        path = out_dir / plot
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("existing plot artifact", encoding="utf-8")
+    metadata = {
+        "analysis_timestamp_utc": "2026-11-30T00:00:00+00:00",
+        "laya_run_directory": "/results/laya-run",
+        "analysis_script_sha256": "original-script-hash",
+        "input_artifacts": [],
+        "plots": list(RECOVERY_PLOTS),
+    }
+    validation = {
+        "status": "FAIL", "errors": ["KeyError: 'paired_index'"],
+        "episode_validation_count": 132,
+        "checks": {
+            "baseline_count": 99, "laya_count": 33,
+            "four_policies_per_schedule": True,
+            "schedule_fingerprints_match": True,
+            "paired_index": {"rows": 132, "schedule_groups": 33,
+                             "rows_per_schedule": 4, "laya_keys_match_manifest": True},
+            "episode_reconciliation": True,
+            "task_rows_and_lifecycle_reconciled": True,
+            "laya_decisions_reconciled": True,
+            "time_series_steps_reconciled": True,
+        },
+    }
+    (out_dir / "analysis_metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    (out_dir / "validation_report.json").write_text(json.dumps(validation), encoding="utf-8")
+
+
+def test_report_recovery_uses_compact_outputs_and_preserves_validation_details(tmp_path):
+    _make_recovery_fixture(tmp_path)
+    validation = recover_report(tmp_path)
+    report = (tmp_path / "analysis_report.md").read_text(encoding="utf-8")
+    persisted = json.loads((tmp_path / "validation_report.json").read_text(encoding="utf-8"))
+    assert "Paired index: 132 rows, 33 schedules, four policies per schedule." in report
+    assert "report-only recovery" in report
+    assert validation["status"] == persisted["status"] == "PASS"
+    assert persisted["checks"]["paired_index"]["rows"] == 132
+    assert persisted["report_recovery"]["original_errors"] == ["KeyError: 'paired_index'"]
+    assert persisted["report_recovery"]["episode_task_or_timeseries_csvs_read"] is False
+
+
+def test_report_recovery_rejects_missing_compact_output(tmp_path):
+    _make_recovery_fixture(tmp_path)
+    (tmp_path / "paired_summary.csv").unlink()
+    with pytest.raises(AnalysisError, match="Missing or empty report recovery inputs"):
+        recover_report(tmp_path)
+    assert not (tmp_path / "report_recovery.json").exists()
+
+
+def test_report_recovery_rejects_failed_reconciliation_check(tmp_path):
+    _make_recovery_fixture(tmp_path)
+    validation_path = tmp_path / "validation_report.json"
+    validation = json.loads(validation_path.read_text(encoding="utf-8"))
+    validation["checks"].pop("laya_decisions_reconciled")
+    validation_path.write_text(json.dumps(validation), encoding="utf-8")
+    with pytest.raises(AnalysisError, match="Existing validation checks are missing or failed"):
+        recover_report(tmp_path)
 

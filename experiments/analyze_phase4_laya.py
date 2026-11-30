@@ -49,6 +49,25 @@ PERFORMANCE_METRICS = (
     "waiting_expiration_ratio", "residual_ratio", "throughput_per_second",
     "throughput_per_minute", "mean_completed_response_ms", "p95_completed_response_ms",
 )
+RECOVERY_CSV_ROWS = {
+    "episode_metrics.csv": 132,
+    "paired_comparisons.csv": 99,
+    "paired_summary.csv": 36,
+    "stratified_summary.csv": 48,
+    "destination_analysis.csv": 660,
+    "decision_overhead.csv": 132,
+}
+RECOVERY_PLOTS = (
+    "plots/completion_ratio_by_trace_load.svg",
+    "plots/deadline_miss_ratio_by_trace_load.svg",
+    "plots/throughput_by_trace_load.svg",
+    "plots/p95_latency_by_trace_load.svg",
+    "plots/paired_deadline_miss_by_trace_load.svg",
+    "plots/paired_completion_by_trace_load.svg",
+    "plots/paired_p95_by_trace_load.svg",
+    "plots/laya_destinations_by_trace_load.svg",
+    "plots/resource_cpu_utilization.svg",
+)
 
 
 class AnalysisError(RuntimeError):
@@ -1097,9 +1116,122 @@ def _report(out_dir: Path, episodes: list[dict], paired: list[dict], stratified:
         f"Input artifacts hashed: {len(provenance['input_artifacts'])}", "",
         "## Plots", "",
     ]
+    if provenance.get("report_recovery"):
+        recovery = provenance["report_recovery"]
+        validation_index = lines.index("## Validation")
+        lines[validation_index:validation_index] = [
+            "## Report recovery", "",
+            f"This report-only recovery reconstructed the report from existing compact analysis outputs at {recovery['recovered_at_utc']}. "
+            "No episode task/time-series CSVs were reread, and no metrics were recomputed.", "",
+        ]
     lines.extend(f"- `{name}`" for name in plot_files)
     lines.append("")
     (out_dir / "analysis_report.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+def _read_compact_csv(path: Path) -> list[dict]:
+    with path.open("r", newline="", encoding="utf-8-sig") as stream:
+        reader = csv.DictReader(stream)
+        if not reader.fieldnames:
+            raise AnalysisError(f"Compact analysis CSV has no header: {path}")
+        return list(reader)
+
+
+def validate_report_recovery_inputs(output_dir: Path) -> tuple[dict, dict, dict[str, list[dict]]]:
+    """Validate only already-generated compact analysis outputs; never opens episode artifacts."""
+    required = [*RECOVERY_CSV_ROWS, "analysis_metadata.json", "validation_report.json"]
+    missing_or_empty = [name for name in required
+                        if not (output_dir / name).is_file() or (output_dir / name).stat().st_size == 0]
+    if missing_or_empty:
+        raise AnalysisError(f"Missing or empty report recovery inputs: {missing_or_empty}")
+    metadata = read_json(output_dir / "analysis_metadata.json")
+    validation = read_json(output_dir / "validation_report.json")
+    checks = validation.get("checks", {})
+    required_true_checks = (
+        "four_policies_per_schedule", "schedule_fingerprints_match",
+        "episode_reconciliation", "task_rows_and_lifecycle_reconciled",
+        "laya_decisions_reconciled", "time_series_steps_reconciled",
+    )
+    failures = [name for name in required_true_checks if checks.get(name) is not True]
+    if checks.get("baseline_count") != 99 or checks.get("laya_count") != 33:
+        failures.append("baseline_count/laya_count")
+    paired_index = checks.get("paired_index")
+    if not isinstance(paired_index, dict):
+        failures.append("checks.paired_index")
+    else:
+        expected_pair_values = {
+            "rows": 132, "schedule_groups": 33, "rows_per_schedule": 4,
+            "laya_keys_match_manifest": True,
+        }
+        failures.extend(f"checks.paired_index.{key}" for key, expected in expected_pair_values.items()
+                        if paired_index.get(key) != expected)
+    if validation.get("episode_validation_count") != 132:
+        failures.append("episode_validation_count")
+    if failures:
+        raise AnalysisError(f"Existing validation checks are missing or failed: {failures}")
+
+    old_errors = validation.get("errors", [])
+    report_error_only = all(error == "KeyError: 'paired_index'" for error in old_errors)
+    if validation.get("status") not in ("PASS", "FAIL"):
+        raise AnalysisError(f"Unexpected validation status for recovery: {validation.get('status')!r}")
+    if validation.get("status") == "FAIL" and (not old_errors or not report_error_only):
+        raise AnalysisError(f"Validation failed for reasons other than the known report lookup error: {old_errors}")
+    if validation.get("status") == "PASS" and old_errors:
+        raise AnalysisError(f"PASS validation contains unresolved errors: {old_errors}")
+
+    declared_plots = metadata.get("plots")
+    if not isinstance(declared_plots, list) or set(declared_plots) != set(RECOVERY_PLOTS):
+        raise AnalysisError("analysis_metadata.json does not declare the expected plot set")
+    plot_paths = []
+    root = output_dir.resolve()
+    for relative in RECOVERY_PLOTS:
+        path = (output_dir / relative).resolve()
+        if not path.is_relative_to(root) or not path.is_file() or path.stat().st_size == 0:
+            raise AnalysisError(f"Missing, empty, or unsafe expected plot path: {relative}")
+        plot_paths.append(path)
+
+    compact_rows: dict[str, list[dict]] = {}
+    for filename, expected_rows in RECOVERY_CSV_ROWS.items():
+        rows = _read_compact_csv(output_dir / filename)
+        if len(rows) != expected_rows:
+            raise AnalysisError(f"Unexpected row count in {filename}: {len(rows)} != {expected_rows}")
+        compact_rows[filename] = rows
+    return metadata, validation, compact_rows
+
+
+def recover_report(output_dir: Path) -> dict:
+    """Rebuild the Markdown report from compact outputs, without episode-data access."""
+    output_dir = output_dir.resolve()
+    metadata, validation, rows = validate_report_recovery_inputs(output_dir)
+    recovered_at = datetime.now(timezone.utc).isoformat()
+    recovery = {
+        "mode": "report_only_recovery",
+        "recovered_at_utc": recovered_at,
+        "recovery_script_sha256": sha256_file(Path(__file__).resolve()),
+        "episode_task_or_timeseries_csvs_read": False,
+        "metrics_recomputed": False,
+        "original_status": validation.get("status"),
+        "original_errors": list(validation.get("errors", [])),
+    }
+    report_validation = dict(validation)
+    report_validation["status"] = "PASS"
+    report_validation["errors"] = []
+    report_provenance = {**metadata, "report_recovery": recovery}
+    _report(
+        output_dir,
+        rows["episode_metrics.csv"], rows["paired_comparisons.csv"],
+        rows["stratified_summary.csv"], rows["paired_summary.csv"],
+        rows["destination_analysis.csv"], rows["decision_overhead.csv"],
+        report_validation, report_provenance, list(RECOVERY_PLOTS),
+    )
+    recovered_validation = dict(validation)
+    recovered_validation["status"] = "PASS"
+    recovered_validation["errors"] = []
+    recovered_validation["report_recovery"] = recovery
+    (output_dir / "validation_report.json").write_text(
+        json.dumps(recovered_validation, indent=2, allow_nan=False), encoding="utf-8"
+    )
+    return recovered_validation
 
 
 def run_analysis(phase4_root: Path, laya_run_dir: Path, output_parent: Path) -> Path:
@@ -1219,13 +1351,29 @@ def run_analysis(phase4_root: Path, laya_run_dir: Path, output_parent: Path) -> 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--laya-run-dir", required=True, type=Path,
+    parser.add_argument("--laya-run-dir", type=Path,
                         help="Completed Phase 4 LAYA matrix run directory")
+    parser.add_argument("--recover-report", type=Path,
+                        help="Recover analysis_report.md from existing compact outputs only")
     parser.add_argument("--phase4-root", type=Path, default=PHASE4_ROOT,
                         help="Phase 4 root containing baseline stage artifacts")
     parser.add_argument("--output-parent", type=Path, default=PHASE4_ROOT / "laya_analysis",
                         help="Parent for a new uniquely named analysis output directory")
     args = parser.parse_args(argv)
+    if args.recover_report is not None:
+        if args.laya_run_dir is not None:
+            parser.error("--recover-report cannot be combined with --laya-run-dir")
+        try:
+            validation = recover_report(args.recover_report)
+        except Exception as exc:
+            print(json.dumps({"recovery_status": "FAIL", "error": f"{type(exc).__name__}: {exc}"}, indent=2))
+            return 2
+        print(json.dumps({"recovery_status": "PASS", "output_directory": str(args.recover_report.resolve()),
+                          "validation_status": validation["status"],
+                          "episode_csvs_read": False, "metrics_recomputed": False}, indent=2))
+        return 0
+    if args.laya_run_dir is None:
+        parser.error("--laya-run-dir is required unless --recover-report is used")
     output = run_analysis(args.phase4_root, args.laya_run_dir, args.output_parent)
     report = read_json(output / "validation_report.json")
     print(json.dumps({"output_directory": str(output), "validation_status": report["status"],
