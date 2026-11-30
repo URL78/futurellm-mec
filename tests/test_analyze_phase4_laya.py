@@ -15,6 +15,7 @@ from experiments.analyze_phase4_laya import (
     load_laya_records,
     normalize_destination,
     _counter_task_csv,
+    _report,
     _validate_summary_task_rows,
 )
 
@@ -246,4 +247,21 @@ def test_laya_matrix_validation_json_is_authoritative_completion_gate(tmp_path):
     (tmp_path / "matrix_validation.json").write_text(json.dumps(matrix_validation), encoding="utf-8")
     with pytest.raises(AnalysisError, match="matrix_validation.json is not authoritative PASS"):
         load_laya_records(tmp_path)
+
+
+def test_report_reads_paired_index_counts_from_validation_checks(tmp_path):
+    validation = {
+        "status": "PASS",
+        "episode_validation_count": 132,
+        "checks": {"paired_index": {"rows": 132, "schedule_groups": 33}},
+    }
+    provenance = {
+        "analysis_timestamp_utc": "2026-11-30T00:00:00+00:00",
+        "laya_run_directory": "/results/laya-run",
+        "analysis_script_sha256": "test-hash",
+        "input_artifacts": [],
+    }
+    _report(tmp_path, [], [], [], [], [], [], validation, provenance, [])
+    report = (tmp_path / "analysis_report.md").read_text(encoding="utf-8")
+    assert "Paired index: 132 rows, 33 schedules, four policies per schedule." in report
 

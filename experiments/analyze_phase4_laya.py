@@ -1028,7 +1028,8 @@ def _report(out_dir: Path, episodes: list[dict], paired: list[dict], stratified:
         "Pairing key: `(trace, target_load, seed, schedule_sha256)`. Paired differences are LAYA minus the named baseline. The 10%, 40%, and 70% strata have three seeds; 85% has two. All summaries are descriptive; no significance claims are made.", "",
         "## Validation", "",
         f"- Matrix validation: **{validation['status']}**; 33 LAYA episodes and 99 baseline episodes; 132 episode artifacts.",
-        f"- Paired index: {validation['paired_index']['rows']} rows, {validation['paired_index']['schedule_groups']} schedules, four policies per schedule.",
+        f"- Paired index: {validation['checks']['paired_index']['rows']} rows, "
+        f"{validation['checks']['paired_index']['schedule_groups']} schedules, four policies per schedule.",
         f"- Episode/task reconciliations: {validation['episode_validation_count']} passed; time-series rows matched actual simulation steps.",
         "- Validation is a prerequisite to metric calculation; any failure aborts comparisons and is recorded in `validation_report.json`.", "",
         "## Metric definitions", "",
