@@ -1137,6 +1137,66 @@ def _read_compact_csv(path: Path) -> list[dict]:
         return list(reader)
 
 
+def _normalize_recovery_report_rows(rows: dict[str, list[dict]]) -> dict[str, list[dict]]:
+    """Normalize optional blanks only in compact rows consumed by the report."""
+    optional_fields = {
+        "stratified_summary.csv": (
+            "completion_ratio_mean", "deadline_miss_ratio_mean",
+            "throughput_per_minute_mean", "p95_completed_response_ms_mean",
+        ),
+        "paired_summary.csv": (
+            "delta_completion_ratio_mean", "delta_deadline_miss_ratio_mean",
+            "delta_throughput_per_minute_mean", "delta_p95_completed_response_ms_mean",
+        ),
+        "decision_overhead.csv": (
+            "decision_wall_mean_ms", "inference_mean_ms", "model_load_latency_ms",
+        ),
+    }
+    for filename, fields in optional_fields.items():
+        for row_number, row in enumerate(rows[filename], start=2):
+            for field in fields:
+                value = row.get(field)
+                if value is None or str(value).strip() == "":
+                    row[field] = None
+                    continue
+                try:
+                    parsed = float(value)
+                except (TypeError, ValueError) as exc:
+                    raise AnalysisError(
+                        f"Invalid optional numeric value in {filename}, column {field}, row {row_number}: {value!r}"
+                    ) from exc
+                if not math.isfinite(parsed):
+                    raise AnalysisError(
+                        f"Non-finite optional numeric value in {filename}, column {field}, row {row_number}: {value!r}"
+                    )
+                row[field] = parsed
+
+    # These destination counts are emitted as integer counts by the original
+    # analysis. Unlike optional latency/statistic columns, blanks cannot mean 0.
+    for row_number, row in enumerate(rows["destination_analysis.csv"], start=2):
+        required = ["accepted_assignment_count", "rejected_attempt_count"]
+        if row.get("policy") == "LAYAAgent":
+            required.append("laya_selected_count")
+        for field in required:
+            value = row.get(field)
+            if value is None or str(value).strip() == "":
+                raise AnalysisError(
+                    f"Missing required numeric value in destination_analysis.csv, column {field}, row {row_number}"
+                )
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError) as exc:
+                raise AnalysisError(
+                    f"Invalid required integer in destination_analysis.csv, column {field}, row {row_number}: {value!r}"
+                ) from exc
+            if parsed < 0:
+                raise AnalysisError(
+                    f"Negative required count in destination_analysis.csv, column {field}, row {row_number}: {parsed}"
+                )
+            row[field] = parsed
+    return rows
+
+
 def validate_report_recovery_inputs(output_dir: Path) -> tuple[dict, dict, dict[str, list[dict]]]:
     """Validate only already-generated compact analysis outputs; never opens episode artifacts."""
     required = [*RECOVERY_CSV_ROWS, "analysis_metadata.json", "validation_report.json"]
@@ -1196,6 +1256,7 @@ def validate_report_recovery_inputs(output_dir: Path) -> tuple[dict, dict, dict[
         if len(rows) != expected_rows:
             raise AnalysisError(f"Unexpected row count in {filename}: {len(rows)} != {expected_rows}")
         compact_rows[filename] = rows
+    _normalize_recovery_report_rows(compact_rows)
     return metadata, validation, compact_rows
 
 

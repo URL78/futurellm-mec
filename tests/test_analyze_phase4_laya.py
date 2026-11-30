@@ -296,6 +296,16 @@ def _make_recovery_fixture(out_dir):
         elif filename == "decision_overhead.csv":
             row = {"policy": "LAYAAgent", "decision_wall_mean_ms": 10,
                    "inference_mean_ms": 9, "model_load_latency_ms": 100}
+            # Historical baseline rows have no LAYA inference/model-load timing;
+            # CSV serialization represents those unavailable metrics as blanks.
+            overhead_rows = [row.copy() for _ in range(count // 4)]
+            for policy in ("RandomAgent", "RoundRobinAgent", "GreedyAgent"):
+                overhead_rows.extend({
+                    "policy": policy, "decision_wall_mean_ms": 10,
+                    "inference_mean_ms": "", "model_load_latency_ms": "",
+                } for _ in range(count // 4))
+            write_rows(filename, overhead_rows)
+            continue
         else:
             row = {"run_id": "fixture"}
         write_rows(filename, [row.copy() for _ in range(count)])
@@ -341,6 +351,30 @@ def test_report_recovery_uses_compact_outputs_and_preserves_validation_details(t
     assert persisted["checks"]["paired_index"]["rows"] == 132
     assert persisted["report_recovery"]["original_errors"] == ["KeyError: 'paired_index'"]
     assert persisted["report_recovery"]["episode_task_or_timeseries_csvs_read"] is False
+    assert "| RandomAgent | 33 | 10 | NA | NA |" in report
+
+
+def test_report_recovery_treats_blank_optional_numeric_fields_as_unavailable(tmp_path):
+    _make_recovery_fixture(tmp_path)
+    validation = recover_report(tmp_path)
+    report = (tmp_path / "analysis_report.md").read_text(encoding="utf-8")
+    assert validation["status"] == "PASS"
+    assert "| RandomAgent | 33 | 10 | NA | NA |" in report
+
+
+def test_report_recovery_rejects_blank_required_destination_count(tmp_path):
+    _make_recovery_fixture(tmp_path)
+    path = tmp_path / "destination_analysis.csv"
+    with path.open("r", newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+        fields = rows[0].keys()
+    rows[0]["laya_selected_count"] = ""
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    with pytest.raises(AnalysisError, match="destination_analysis.csv, column laya_selected_count"):
+        recover_report(tmp_path)
 
 
 def test_report_recovery_rejects_missing_compact_output(tmp_path):
