@@ -1,339 +1,161 @@
-# futurellm-mec
+# FutureLLM-MEC
 
-**LLM-driven task offloading for Mobile Edge Computing (MEC)** — a research framework that investigates whether Large Language Models can make smarter real-time offloading decisions than classical schedulers, and how to make that practical despite an LLM's inference latency.
+**An Empirical Investigation of Pretrained Language Models for Adaptive Task Offloading in Mobile Edge Computing**
 
-> **One-line thesis:** LLM semantic reasoning improves offloading decisions, but LLM inference (~550 ms) is far too slow for hard real-time deadlines (~37 ms) — so we pair the LLM with a millisecond-latency policy network in a **latency-aware hybrid** architecture.
+FutureLLM-MEC is an academic research repository for evaluating task-allocation policies in a trace-driven, discrete-time Mobile Edge Computing (MEC) simulator. Major-2 focuses on whether pretrained LAYA inference responds to structured device, task, network, and edge-server state, and whether those decisions improve measured scheduling outcomes over conventional baselines. The repository contains the simulator, workload replay code, policies, experiment drivers, validation tests, saved analyses, plots, and report sources.
 
----
+## Research overview
 
-## Table of contents
-- [Motivation](#motivation)
-- [Key results](#key-results-so-far)
-- [System architecture](#system-architecture)
-- [How the decision loop works](#how-the-decision-loop-works)
-- [The hybrid agent](#the-hybrid-agent-core-idea)
-- [Dataset](#dataset)
-- [Project structure](#project-structure)
-- [Setup](#setup)
-- [How to run](#how-to-run)
-- [Agents](#agents)
-- [Reward function](#reward-function)
-- [Contributions / novelty](#contributions--novelty)
-- [Roadmap](#roadmap)
-- [Honest limitations](#honest-limitations)
+MEC places compute services close to mobile devices so that tasks can execute locally or at nearby edge servers. Offloading is a per-task destination decision. It is difficult because the servers are heterogeneous, queues evolve as decisions are made, tasks have different compute and deadline requirements, and wireless conditions affect estimated transfer time. A destination that is fast or lightly loaded for one task may become congested for later tasks.
 
----
+The central question is:
 
-## Motivation
+> Can a lightweight pretrained language model make meaningful adaptive offloading decisions when provided with current task, device, network, and edge-server conditions?
 
-In Mobile Edge Computing, a device continuously generates compute tasks and must decide, **per task and in real time**, where to run each one:
+The experiments separate **validity** (did the model return one of the allowed actions?), **input responsiveness** (did predictions change when controlled state inputs changed?), and **scheduling quality** (what happened to task completion and deadline metrics in the simulator?). A valid action alone is not evidence of a useful decision.
 
-- **locally** on the device, or
-- **offload** to one of *N* edge servers.
+## Verified Major-2 findings
 
-The goal is to minimise latency, meet task deadlines, and avoid overloading server queues — especially under **bursty** traffic.
+The principal paired evaluation contains 33 schedules from three selected Alibaba service-instance profiles, four target-load calibrations (10%, 40%, 70%, 85%), and two or three seeds per trace/load cell. Random, Round Robin, and Greedy baseline runs are paired with one LAYA run per schedule. A separate destination-concentration experiment replays the same 33 schedules under six fixed-allocation conditions (198 runs) and does **not** invoke LAYA.
 
-The industry-standard approach is a **greedy** heuristic (send to the shortest queue). It works, but it is **myopic**: it only sees queues *right now*, so it happily floods the "shortest" server moments before a burst overwhelms it. An LLM can reason about task *semantics* (e.g. "this is safety-critical, route it to the fastest free server") that a pure number-cruncher cannot — **if** it can decide fast enough. This project builds the full system to test that trade-off with real workload traces.
+| Observation | Verified result | Interpretation |
+|---|---:|---|
+| LAYA Phase-4 valid decisions | 1,594,235 / 1,594,235; no fallbacks in the completed matrix | Output validity was high in these runs; it does not demonstrate adaptive quality. |
+| LAYA selected Edge3 | 99.12% of recorded decisions; Edge2 0.88%; Local, Edge1, Edge4 0% | This is a selected-action frequency, not a model confidence. Model-reported choice probabilities are a different, uncalibrated diagnostic. |
+| LAYA mean model-call inference latency | 43.378 ms in the separate GPU validation | The validation used a Tesla T4 and measured `system_one` call duration. This cost was not charged to simulator deadlines. |
+| LAYA vs Edge3-only | Across paired schedules, mean LAYA-minus-Edge3 completion ratio +0.0065, throughput +0.064 tasks/s, completed-task P95 +0.7 ms | Outcomes are close on these averages, but the policies are not equivalent and their trajectories differ. |
+| Round Robin vs LAYA | Mean paired completion-ratio difference (LAYA minus RR) -0.3080 | Round Robin had better completion, on-time completion, throughput, and fewer deadline misses in all 12 trace/load strata in the validated three-policy comparison. |
+| Destination concentration | Round Robin had the best mean completion, on-time completion, throughput, deadline-miss, and expiration outcomes in all 12 strata; Edge3-only had the lowest completed-task P95 | Read P95 with completion: it is calculated only among completed tasks and has survivor bias. |
+| Counterfactual probes | Edge3 selected 300/360 times (83.33%); Edge2 60/360 (16.67%); zero fallbacks | Some probabilities shifted while the final selected action remained unchanged. These controlled probes do not establish internal reasoning or real-world generalization. |
 
----
+All comparisons are descriptive; the available seed counts (three at 10–70%, two at 85%) do not support unqualified statistical-significance claims. Results apply to this simulator, selected traces, and synthetic task configuration.
 
-## Key results (so far)
-
-Evaluated on Alibaba 2021 microservice traces, bursty arrivals, 4 edge servers. **Greedy is the target to beat.**
-
-| Agent | Mean reward ↑ | Task latency (ms) ↓ | Deadline miss rate ↓ |
-|-------|--------------:|--------------------:|---------------------:|
-| Random | -973.6 | 213.1 | 38.6 % |
-| Round-Robin | -142.4 | 214.7 | 40.3 % |
-| **Greedy** (baseline target) | -123.2 | 213.2 | **18.9 %** |
-| **LLM (zero-shot)** | **-96.5** | **205.4** | 20.5 % |
-
-**Honest read:** with *no training*, the zero-shot LLM already **matches** a strong hand-tuned heuristic — clearly better on reward and latency, roughly tied on deadline misses. This is the **"before"** baseline; reinforcement fine-tuning (Phase 5) is expected to push the miss rate clearly below Greedy.
-
-![Deadline miss rate by agent](experiments/results/figures/miss_rate.png)
-
-![Task latency and mean reward by agent](experiments/results/figures/latency_reward.png)
-
-**Innovation-2 finding (LLM latency):** every LLM call (~486 ms mean) exceeds the ~37 ms task deadline — **100 % of calls violate the deadline**. An LLM cannot be used online per-task, which is precisely why the hybrid fallback exists.
-
-![LLM inference latency vs task deadline](experiments/results/figures/llm_latency_hist.png)
-
-The decoder handles the LLM's non-deterministic output robustly — most responses parse as clean JSON, the rest via regex, with zero unrecoverable failures:
-
-![How LLM outputs were decoded](experiments/results/figures/decode_methods.png)
-
-> Figures are regenerated with `python experiments/plot_results.py`.
-
----
+For the authoritative detailed results see [`experiments/analysis/laya_edge3_roundrobin_comparison/report.md`](experiments/analysis/laya_edge3_roundrobin_comparison/report.md), [`experiments/analysis/destination_concentration/analysis-20261201T0541Z/report.md`](experiments/analysis/destination_concentration/analysis-20261201T0541Z/report.md), and the exported Phase-4 LAYA evidence documented under [Evidence availability](#evidence-availability).
 
 ## System architecture
 
-The project is a simplified Gymnasium-style RL environment plus a family of interchangeable agents.
-
 ```mermaid
 flowchart LR
-    subgraph SIM["Simulator (MEC environment)"]
-        TG[Task generator /<br/>Trace player]
-        DEV[Mobile device]
-        CH[Channel model]
-        SRV[Edge servers x N]
-    end
-
-    subgraph AGENT["Agent (pluggable)"]
-        A["decide(state)"]
-    end
-
-    SIM -- "state: numeric + text" --> AGENT
-    AGENT -- "action: 0=local, 1..N=server" --> SIM
-    SIM -- "reward, done, info" --> AGENT
-
-    AGENT -.-> EVAL[Evaluation<br/>metrics tracker]
+    A[Alibaba Cluster Trace v2021<br/>providerRPC_MCR] --> B[Select one service-instance series<br/>validate timestamps and values]
+    B --> C[Scale minute-level intensity<br/>lambda_sim = kappa q_m]
+    C --> D[Poisson arrivals per minute<br/>uniform event times]
+    D --> E[Synthetic MEC task attributes<br/>type, CPU, size, deadline, priority]
+    E --> F[Immutable schedule + replay cursor]
+    F --> G[Simulator state construction]
+    G --> H{Allocation policy}
+    H --> I[Random]
+    H --> J[Round Robin]
+    H --> K[Greedy]
+    H --> L[Pretrained LAYA<br/>typed choice; optional runtime]
+    I --> M[Local / Edge1–Edge4 selection]
+    J --> M
+    K --> M
+    L --> M
+    M --> N[Queue admission and execution]
+    N --> O[Completion, late completion,<br/>expiration, rejection]
+    O --> P[Task/resource metrics]
+    P --> Q[Paired validation and analysis]
 ```
 
-Every agent implements the **same one-method interface** — `decide(state) -> action` — so the evaluation loop works with any agent without changing a line. Swapping Random → Greedy → LLM → Hybrid is a one-line change.
+The trace drives arrival intensity only. Sampled arrivals become **synthetic MEC tasks**; RPC records are not converted one-for-one into simulator tasks. LAYA is one interchangeable policy implementation. It receives a compact JSON serialization of structured task/device/network/server state through the package's native typed-choice API. It does not receive future trace values.
 
-### Module map
+## Technologies and tools
 
-```mermaid
-flowchart TB
-    subgraph simulator
-        env[environment.py<br/>reset/step, reward, state]
-        edge[edge_server.py]
-        mob[mobile_device.py]
-        chan[channel_model.py]
-        gen[task_generator.py]
-        trace[trace_player.py]
-    end
-    subgraph agents
-        base[base_agent.py]
-        rand[random_agent.py]
-        rr[round_robin_agent.py]
-        greedy[greedy_agent.py]
-        llm[llm_agent.py]
-        pol[policy_network.py]
-        hyb[hybrid_agent.py]
-    end
-    subgraph prompts
-        pb[prompt_builder.py<br/>state -> English]
-        dd[decision_decoder.py<br/>LLM text -> action]
-    end
-    subgraph evaluation
-        met[metrics.py]
-    end
-    subgraph experiments
-        rb[run_baselines.py]
-        tp[train_policy.py]
-        rl[run_llm.py]
-    end
+Verified from the repository and experiment metadata:
 
-    env --> base
-    base --> rand & rr & greedy & llm & pol & hyb
-    llm --> pb & dd
-    hyb --> llm & pol
-    rb & tp & rl --> env
-    rb & tp & rl --> met
+- **Python** simulator, policies, tests, experiment and analysis scripts.
+- **NumPy**, **pandas**, and **PyTorch** (the latter is used by the policy-network code and LAYA runtime); **Matplotlib** for plots. Package pins are in [`requirements.txt`](requirements.txt).
+- **LAYA `0.5.6`**, model identifier `convaiinnovations/laya`, native `system_one` typed-choice API. LAYA is optional and is not in the base requirements file.
+- **Alibaba Cluster Trace v2021 MSRTQps**, using selected `providerRPC_MCR` series. The full original dataset is not included in this Git repository.
+- **pytest** for automated tests. The test files cover simulator lifecycle, replay, runners, LAYA adapter/counterfactual paths, analysis and evidence export.
+- **GPU validation hardware:** NVIDIA Tesla T4; experiment metadata records CUDA-enabled PyTorch `2.14.0+cu130`, `cuda` device and `eager` backend. The exact CUDA driver/runtime stack and checkpoint hash were not recorded by the exported evidence.
+
+## Repository map
+
+```text
+agents/                  Baseline, neural, Groq-era, hybrid and LAYA agent adapters
+data/                    Trace fetch/filter scripts and checked-in trace analyses
+docs/                    Workload design, verification and Phase-4 reports
+evaluation/              Lifecycle metrics, task records, manifests and analysis helpers
+experiments/              Experiment drivers, saved run results and analyses/plots
+prompts/                  Legacy free-text prompt and decoder path (not LAYA's interface)
+simulator/                MEC environment, task/server/device/channel, trace replay
+tests/                    pytest unit and integration-style tests
+submission/               Major-2 report sources/PDF/ZIP and revision notes
+submission reports/       Major-1 report and presentation archives
+PROJECT_CONTEXT.md        Research and technical handover (complements this README)
+requirements.txt           Pinned Python dependencies
 ```
 
----
+Important entry points include `simulator/environment.py`, `simulator/trace_player.py`, `simulator/task_generator.py`, `agents/laya_agent.py`, `experiments/run_phase4_baselines.py`, `experiments/run_phase4_laya.py`, `experiments/run_destination_concentration.py`, and `evaluation/phase3_metrics.py`.
 
-## How the decision loop works
+## Quick start
 
-```mermaid
-sequenceDiagram
-    participant E as Environment
-    participant A as Agent
-    participant M as Metrics
-    E->>E: reset() — generate first task
-    loop each timestep (episode = 200 steps)
-        E->>A: state {numeric[45], text, servers, task}
-        A->>A: decide()  (heuristic / NN / LLM)
-        A->>E: action (0=local, 1..N=server)
-        E->>E: route task, advance sim, compute reward
-        E->>M: latency, drops, queue growth
-    end
-    M->>M: aggregate: miss rate, p95 latency, reward
-```
+### Prerequisites and environment
 
-- **State** is provided in two forms: a 45-dim numeric vector (for the neural policy) and a structured English description (for the LLM prompt).
-- **Reward** penalises latency, queue growth, and local-processing energy (see [Reward function](#reward-function)).
+The repository has no checked-in `pyproject.toml`, `setup.py`, or environment lock file. `requirements.txt` pins the core libraries but does not specify a Python interpreter version. Use a supported Python version compatible with those pinned packages; the original README's Python 3.13 claim is not confirmed by project metadata. LAYA validation also needs the optional `laya==0.5.6` runtime, access to the model identifier, and a compatible CUDA environment if using the recorded GPU configuration.
 
----
-
-## The hybrid agent (core idea)
-
-The hybrid agent is the project's architectural contribution. It runs a fast policy network **and** the LLM, then chooses based on the deadline budget:
-
-```mermaid
-flowchart TD
-    S[Incoming task + state] --> P[Policy network<br/>&lt;1 ms, always ready]
-    S --> L[LLM call<br/>~550 ms, semantic reasoning]
-    P --> G{LLM finished within<br/>deadline budget<br/>AND confident?}
-    L --> G
-    G -- yes --> UL[Use LLM decision]
-    G -- "no (too slow / failed)" --> UP[Use policy-network decision]
-    UL --> O[Action]
-    UP --> O[Action]
-    O --> LOG[Log source: llm vs fallback]
-```
-
-Under the tight deadlines in these traces, the LLM is essentially always too slow, so the hybrid **falls back to the policy network ~100 % of the time** — which is itself a key finding and motivates Phase 5 (distilling LLM-quality decisions into the fast network).
-
----
-
-## Dataset
-
-**Alibaba Cluster Trace 2021** (microservice traces) — real production workload data.
-
-> ⚠️ The raw + processed dataset is **~18 GB and is NOT stored in this repo** (git-ignored). Only the scripts to fetch and build it are versioned. This is standard practice for datasets.
-
-```mermaid
-flowchart LR
-    RAW["raw/*.tar.gz<br/>(MSRTQps, MSResource, Node)"] -->|extract| EXT["data/*.csv"]
-    EXT -->|data/filter_trace.py| FILT["filtered/msrtqps_filtered.csv<br/>(104 MB)"]
-    FILT -->|simulator/trace_player.py| ENV["MEC environment<br/>arrival pattern"]
-```
-
-**To regenerate the data locally:**
-
-```bash
-# 1. Fetch raw trace archives
-bash data/alibaba_v2021/fetchData.sh          # or fetchData_curl.sh
-
-# 2. Filter/aggregate into the trace the simulator replays
-python data/filter_trace.py
-```
-
-If the trace CSV is missing, the simulator automatically falls back to a synthetic `TaskGenerator`, so the code still runs end-to-end without the download.
-
----
-
-## Project structure
-
-```
-futurellm-mec/
-├── simulator/            # MEC environment + components
-│   ├── environment.py    #   reset/step, state, reward
-│   ├── edge_server.py    #   server queues, processing
-│   ├── mobile_device.py  #   local processing, battery
-│   ├── channel_model.py  #   wireless transfer time
-│   ├── task_generator.py #   synthetic task arrivals
-│   └── trace_player.py    #   replays Alibaba trace
-├── agents/               # all agents share decide(state)->action
-│   ├── base_agent.py
-│   ├── random_agent.py / round_robin_agent.py / greedy_agent.py
-│   ├── llm_agent.py      #   Groq LLM + throttle + cache + fallback
-│   ├── policy_network.py #   ~7k-param NN, fast fallback
-│   └── hybrid_agent.py   #   latency-aware LLM+NN combination
-├── prompts/
-│   ├── prompt_builder.py #   state -> structured English
-│   └── decision_decoder.py #  LLM text -> valid action (JSON/regex/fallback)
-├── evaluation/metrics.py # miss rate, p95 latency, reward, overflow
-├── experiments/
-│   ├── run_baselines.py  # Random/RoundRobin/Greedy -> baselines.csv
-│   ├── train_policy.py   # imitation-learn Greedy -> policy_net.pt
-│   ├── run_llm.py        # LLM/Hybrid eval -> comparison.csv
-│   └── results/          # small CSV results + checkpoint (committed)
-├── data/                 # scripts only; heavy data git-ignored
-├── requirements.txt
-└── README.md
-```
-
----
-
-## Setup
-
-Requires **Python 3.13**. Uses an isolated virtual environment.
-
-```bash
-# 1. Create and activate a virtual environment
+```powershell
 python -m venv .venv
-source .venv/Scripts/activate      # Windows (Git Bash)
-# source .venv/bin/activate        # macOS / Linux
-
-# 2. Install dependencies
-pip install -r requirements.txt
-
-# 3. (LLM agent only) add your Groq API key
-echo "GROQ_API_KEY=your_key_here" > .env
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
-Get a free Groq API key at <https://console.groq.com>.
+### Dataset
 
----
+The trace player expects the filtered file at:
 
-## How to run
+`data/alibaba_v2021/filtered/providerRPC_MCR_40_services_instance_preserving.csv`
 
-```bash
-# 1. Baselines (Random / Round-Robin / Greedy) — fast, no API
-python experiments/run_baselines.py
+That large file is not tracked. Fetch and filtering scripts exist in `data/alibaba_v2021/` and `data/filter_trace.py`, but these download/extraction instructions have not been validated in a clean environment. See the scripts and `data/external/alibaba_v2021/analysis/` before obtaining data. Preserve source values and missing observations; do not create a sum across instances unless an experiment explicitly validates such an aggregation.
 
-# 2. Train the fast fallback policy network (imitates Greedy) — CPU, ~1-2 min
-python experiments/train_policy.py
+### Tests and experiment commands
 
-# 3. Evaluate the LLM (and optionally the Hybrid) — needs GROQ_API_KEY
-python experiments/run_llm.py --episodes 5 --agents llm --throttle 6
+```powershell
+python -m pytest tests/ -v -ra
+python experiments/run_phase4_baselines.py --help
+python experiments/run_phase4_laya.py --help
+python experiments/validate_laya_inference.py --help
+python experiments/validate_laya_counterfactual.py --help
+python experiments/run_destination_concentration.py --help
 ```
 
-Results are written to `experiments/results/comparison.csv`.
+The `--help` commands inspect the runners without launching experiments. The Phase-4 baseline runner supports selectors such as `--traces`, `--loads`, `--seeds`, and `--output-root`; LAYA and destination runner options should be checked from their own `--help` before use. A normal matrix invocation can be expensive and writes a new timestamped output tree. Do not point an experiment at an existing result directory.
 
-> **Free-tier note:** the Groq free tier caps at ~500k tokens/day (~one 20-episode run). Use `--episodes 5 --throttle 6` for a clean run that fits the budget; watch the `API errors` line — it should read `0.0%`.
+Analysis commands depend on their saved input files. The consolidated Phase-4 analysis is in `experiments/results/phase4/consolidated/analyze_phase4.py`; run it only when its original inputs are present. The destination concentration analysis script is in `experiments/analysis/destination_concentration/analysis-20261201T0541Z/analyze.py`. The LAYA/Edge3/Round Robin report and summaries are already generated under `experiments/analysis/laya_edge3_roundrobin_comparison/`. Exact flags and data prerequisites must be confirmed from each script before rerunning. This documentation task did not execute a simulator, model, or test suite.
 
----
+## Completed experiments
 
-## Agents
+| Experiment | Purpose | Authoritative evidence |
+|---|---|---|
+| LAYA inference validation | Measure typed-choice validity, repeatability, option-order effects, input sensitivity, and model-call latency on a synthetic simulator state. | Exported evidence: `research_evidence_export/validation/inference/` in the companion evidence repository; source driver `experiments/validate_laya_inference.py`. |
+| LAYA counterfactual probes | Change server speed/identity, queue/wait, congestion, and local-state inputs in 12 controlled scenarios; measure selected actions and model-reported distributions. | `research_evidence_export/validation/counterfactual/` in the companion evidence repository; driver `experiments/validate_laya_counterfactual.py`. |
+| Phase-4 paired baselines + LAYA | Evaluate Random, Round Robin, Greedy, and pretrained LAYA over 33 identical workload schedules. | Baselines and consolidated analysis: `experiments/results/phase4/`; LAYA raw-run export and validation in companion evidence repository. |
+| Destination concentration | Compare Local-only, Edge1–4-only, and Round Robin on the same 33 schedules (198 runs) to isolate destination concentration. It is CPU-only and does not invoke LAYA. | `experiments/results/destination_concentration/destination-concentration-20261130T192837.722918Z/`; analysis under `experiments/analysis/destination_concentration/analysis-20261201T0541Z/`. |
+| LAYA vs Edge3-only vs Round Robin | Diagnose whether LAYA's Edge3-heavy decisions are associated with its performance by pairing task-level outcomes and schedule hashes. | `experiments/analysis/laya_edge3_roundrobin_comparison/` (report, per-schedule CSV, summaries, validation, plots). |
+| Major-1 Groq Llama 3.1 | Earlier integration/API demonstration using a separate hosted model path. It is not the Major-2 LAYA experiment. | Legacy source `agents/llm_agent.py`, `experiments/run_llm.py`, Major-1 report/PPT archives. Results/configuration must be treated separately. |
 
-| Agent | Strategy | Speed | Notes |
-|-------|----------|-------|-------|
-| `RandomAgent` | uniform random server | instant | sanity floor |
-| `RoundRobinAgent` | cycle servers | instant | naive balancing |
-| `GreedyAgent` | shortest estimated wait | instant | **industry-standard baseline** |
-| `PolicyNetworkAgent` | ~7k-param NN (imitates Greedy) | <1 ms | hybrid fallback |
-| `LLMAgent` | Groq LLM, zero-shot | ~550 ms | semantic reasoning; robust decoder + throttle + cache |
-| `HybridAgent` | LLM + NN, deadline-gated | adaptive | the architectural contribution |
+## Limitations
 
-**LLM robustness engineering** (in `llm_agent.py`): client-side throttle (respects Groq TPM/RPM), a persistent decision cache (`prompt -> decision`, makes reruns free + reproducible), fast-fail timeout + limited retries, and a **state-aware greedy fallback** so a failed API call degrades gracefully instead of flooding one server.
+- Alibaba data supplies workload intensity, not individual MEC task records. Task classes, CPU demands, sizes, deadlines and priorities are generated synthetically.
+- Trace-to-arrival conversion assumes piecewise-constant minute intensity and a Poisson count model, with a separate calibration coefficient for each trace/load target.
+- Transfer time is estimated for policy state/reward, but is not incorporated into the simulator's actual task completion or deadline accounting. There is no transmission queue or bandwidth reservation.
+- No validated physical energy or memory model is available. Queue occupancy is waiting-plus-active queue-slot occupancy, not CPU utilization; local availability is a queue-slot proxy, not CPU availability.
+- Completed-task latency excludes tasks that expire, are rejected, or remain incomplete. It has survivor bias and must be read alongside completion and deadline outcomes.
+- LAYA inference timing is measured separately and excluded from simulator deadline outcomes. A deployment's end-to-end decision latency would change real-time feasibility.
+- Counterfactual input probes do not reveal internal reasoning. Model-reported probabilities are not established as calibrated confidence.
+- The sample has only two or three schedules per trace/load stratum, and the analyses are descriptive. Do not make unqualified significance or causal claims.
 
----
+## Future work (not yet implemented)
 
-## Reward function
+The research materials identify communication-aware scheduling, transmission queues, end-to-end latency accounting, validated energy/memory models, larger independent workload samples, improved state representation, controlled model/prompt comparisons, adaptive or learned policies, and improved LAYA responsiveness as directions for later study. These are proposals, not current simulator capabilities.
 
-```
-reward = -(w_latency · latency_ms)
-         -(w_queue   · max(0, queue_growth))
-         -(w_energy  · local_energy_cost)
-         / 100        # normalised
-```
+## References and acknowledgements
 
-The **queue-growth** term (`ΔQ`) is deliberate: it penalises decisions that bloat *future* queues, training the policy to be **future-aware** — directly targeting Greedy's myopia. Default weights: latency 1.0, queue 0.5, energy 0.1.
+- Alibaba Cluster Trace v2021, official dataset project: <https://github.com/alibaba/clusterdata>. The simulator uses the MSRTQps microservice telemetry subset and specifically `providerRPC_MCR` for arrival intensity.
+- LAYA package/API, project repository and typed questions documentation: <https://github.com/NandhaKishorM/laya> and <https://github.com/NandhaKishorM/laya/blob/main/docs/questions-and-answers.md>. The experiment records package version 0.5.6 and model ID `convaiinnovations/laya`.
+- Major-1/2 academic report packages are retained in `submission/` and `submission reports/`; see their bibliographies for the cited MEC and offloading literature.
 
----
+## Evidence availability
 
-## Contributions / novelty
-
-1. **Latency-aware hybrid inference.** LLM inference latency (~550 ms) dwarfs the task deadline (~37 ms) — quantified here as **100 % deadline violations**. Most LLM-scheduling work ignores that the decision-maker is itself too slow; this framework measures it and architects around it with a parallel millisecond-latency policy and deadline-gated selection.
-2. **Future-aware (congestion-aware) reward.** A queue-growth penalty targets the specific failure mode of greedy scheduling under bursts.
-3. **Distilling LLM reasoning into a real-time policy.** The endgame (Phase 5): a fast network that reproduces the LLM's good decisions at <1 ms — LLM-quality choices at real-time speed.
-
-Grounded throughout in **real Alibaba 2021 production traces** rather than purely synthetic load.
-
----
-
-## Roadmap
-
-- [x] **Phase 1-2** — MEC simulator + Alibaba trace pipeline
-- [x] **Phase 3** — classical baselines + metrics
-- [x] **Phase 4** — zero-shot LLM agent + latency-aware hybrid + robustness engineering
-- [ ] **Phase 5** — GRPO reinforcement fine-tuning of a local model (GPU) → the "after"
-- [ ] **Phase 6** — full evaluation, ablations, plots, write-up
-
----
-
-## Honest limitations
-
-- LLM/Hybrid numbers currently use fewer episodes (5) than the baselines (20) due to free-tier API limits; a matched 20-episode run is planned via a higher-limit provider.
-- The environment does not yet charge the LLM's inference latency against the task deadline in the miss-rate metric; LLM latency is tracked separately (Innovation 2). Folding it into the online metric is future work.
-- Deadline-miss rate is computed from server-side task accounting; locally-processed tasks are handled separately.
-
----
-
-*This is an academic research project (major project, Part 1). Phase 5 fine-tuning and full evaluation follow in Part 2.*
+The completed LAYA raw matrix and GPU validation were exported to the companion repository `futurellm-mec-research-evidence`, under `research_evidence_export/`. This source checkout contains the export/analysis code and the derived LAYA/Edge3/Round Robin analysis, but not the full original LAYA run directory. See `research_evidence_export/export_manifest.json` in that companion repository for provenance and file-level validation. Do not treat the earlier dry-run matrix in this checkout as a completed LAYA evaluation.
